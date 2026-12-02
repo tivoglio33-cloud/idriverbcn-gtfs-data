@@ -1,0 +1,1413 @@
+# ------------------------------------------------------------------
+# ACTUALIZAR RECORRIDOS DE iDriverBCN — EN EL REPO PÚBLICO (01/12/2026)
+#
+# Es el mismo trabajo que hacía "Actualizar GTFS de TMB" (update-gtfs.yml)
+# en el repo privado tivoglio-driver-bus-tmb, pero aquí, en el repo
+# público idriverbcn-gtfs-data. Motivo: GitHub da minutos GRATIS E
+# ILIMITADOS a los repos públicos. En noviembre de 2026 se gastaron los
+# 2.000 minutos gratis de los repos privados (sobre todo por las builds
+# de Android) y la actualización nocturna se quedó bloqueada.
+#
+# Qué hace (igual que antes):
+#   1. Descarga el GTFS de TMB y el del AMB.
+#   2. Ejecuta procesar.js (va escrito aquí dentro, más abajo).
+#   3. Deja el resultado AQUÍ MISMO: routes_shapes.gtfsdata (lo que
+#      descarga la app) y la carpeta web/ (datos fijos de la web).
+#   4. Guarda su "memoria" de recorridos habituales en
+#      estado/recorridos_guardados.json (antes estaba en
+#      assets/gtfs/ del repo privado).
+#
+# Quién lo lanza:
+#   - cron-job.org (03:05, 04:05 y 12:05 hora de Madrid), con
+#     "workflow_dispatch". Es el reloj principal.
+#   - Dos horarios de reserva de GitHub, por si cron-job.org fallara.
+#
+# Necesita en este repo (Settings → Secrets and variables → Actions):
+#   TMB_APP_ID y TMB_APP_KEY  (la misma clave de TMB que el repo privado).
+# No necesita DATA_REPO_TOKEN: publica en su propio repo con el permiso
+# "contents: write" de abajo.
+# ------------------------------------------------------------------
+name: Actualizar recorridos (repo publico)
+
+on:
+  schedule:
+    - cron: '23 4 * * *'    # reserva 1
+    - cron: '47 8 * * *'    # reserva 2
+  workflow_dispatch:
+
+concurrency:
+  group: actualizar-recorridos
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # procesar.js lee y escribe en assets/gtfs/ (como en el repo privado).
+      # Aquí esa carpeta es solo de trabajo: se rellena con la memoria
+      # guardada y al final se vuelve a copiar a estado/.
+      - name: Preparar carpeta de trabajo
+        run: |
+          mkdir -p assets/gtfs
+          if [ -f estado/recorridos_guardados.json ]; then
+            cp estado/recorridos_guardados.json assets/gtfs/recorridos_guardados.json
+            echo "Memoria de recorridos cargada"
+          else
+            echo "AVISO: no hay estado/recorridos_guardados.json (se empieza sin memoria)"
+          fi
+
+      - name: Descargar GTFS de TMB
+        env:
+          TMB_APP_ID: ${{ secrets.TMB_APP_ID }}
+          TMB_APP_KEY: ${{ secrets.TMB_APP_KEY }}
+        run: |
+          curl -sL "https://api.tmb.cat/v1/static/datasets/gtfs.zip?app_id=${TMB_APP_ID}&app_key=${TMB_APP_KEY}" -o gtfs.zip
+          unzip -o gtfs.zip -d gtfs_data
+          ls -la gtfs_data/
+
+      # Paradas de los OTROS operadores del AMB (31/10/2026), para pintarlas
+      # en el mapa de la web. Si falla, no pasa nada: solo salen las de TMB.
+      - name: Descargar GTFS del AMB (paradas de otros operadores)
+        continue-on-error: true
+        run: |
+          # 01/11/2026: el 31/10 por la tarde la descarga falló y la web y la
+          # app se quedaron sin paradas azules. Ahora se reintenta 3 veces y,
+          # por si aun así falla, se guarda el archivo publicado de antes para
+          # recuperar de él las paradas del AMB (ver "paradas del AMB" abajo).
+          for i in 1 2 3; do
+            if curl -sfL --max-time 180 "https://www.ambmobilitat.cat/OpenData/google_transit.zip" -o amb.zip && unzip -tq amb.zip >/dev/null; then break; fi
+            echo "AVISO: descarga del AMB fallida (intento $i)"; rm -f amb.zip; sleep 30
+          done
+          unzip -o amb.zip stops.txt routes.txt trips.txt stop_times.txt -d amb_gtfs || echo "AVISO: no se pudo descomprimir el GTFS del AMB"
+          curl -sfL --max-time 60 "https://raw.githubusercontent.com/tivoglio33-cloud/idriverbcn-gtfs-data/main/web/paradas_todas.json" -o amb_previo.json || echo "AVISO: sin copia anterior de paradas_todas.json"
+          ls -la amb_gtfs/ || true
+
+      - name: Procesar y generar JSON
+        env:
+          TMB_APP_ID: ${{ secrets.TMB_APP_ID }}
+          TMB_APP_KEY: ${{ secrets.TMB_APP_KEY }}
+        run: |
+          cat > procesar.js << 'JSEOF'
+          const fs = require('fs');
+
+          // Los secretos llegan como variables de entorno del paso (ver el bloque
+          // env: de este step), NO incrustados aqui dentro. Si este bloque run
+          // contiene una expresion de GitHub, GitHub lo evalua entero como
+          // plantilla y hay un tope de 21.000 caracteres que este script supera.
+          const APP = 'app_id=' + process.env.TMB_APP_ID + '&app_key=' + process.env.TMB_APP_KEY;
+          const BASE = 'https://api.tmb.cat/v1/transit/linies/bus';
+
+          // ============================================================
+          // PARTE 1 - GTFS SEMANAL (para las variantes secundarias)
+          // ============================================================
+
+          function parseCSVLine(line) {
+            const result = [];
+            let cur = '', inQuotes = false;
+            for (let i = 0; i < line.length; i++) {
+              const char = line[i];
+              if (inQuotes) {
+                if (char === '"') {
+                  if (line[i + 1] === '"') { cur += '"'; i++; }
+                  else { inQuotes = false; }
+                } else cur += char;
+              } else {
+                if (char === '"') inQuotes = true;
+                else if (char === ',') { result.push(cur); cur = ''; }
+                else cur += char;
+              }
+            }
+            result.push(cur);
+            return result;
+          }
+
+          function parseCSV(text) {
+            const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
+            if (lines.length === 0) return [];
+            const headers = parseCSVLine(lines[0]).map(h => h.trim());
+            return lines.slice(1).map(line => {
+              const values = parseCSVLine(line);
+              const obj = {};
+              headers.forEach((h, idx) => { obj[h] = values[idx] !== undefined ? values[idx].trim() : ''; });
+              return obj;
+            });
+          }
+
+          const leerCSV = ruta => parseCSV(fs.readFileSync(ruta, 'utf8'));
+
+          const routes = {};
+          leerCSV('gtfs_data/routes.txt').forEach(r => {
+            if (r.route_type === '3') routes[r.route_id] = r.route_short_name;
+          });
+          console.log('Rutas bus en el GTFS:', Object.keys(routes).length);
+
+          // ------------------------------------------------------------
+          // CALENDARIO
+          // TMB casi no usa calendar.txt (solo 4 entradas). El calendario de
+          // verdad esta en calendar_dates.txt, que son fechas sueltas: de cada
+          // fecha se deduce el dia de la semana y asi si salen las etiquetas.
+          // ------------------------------------------------------------
+          const calendario = {};
+
+          function calendarioDe(sid) {
+            if (!calendario[sid]) calendario[sid] = { dias: [false, false, false, false, false, false, false], inicio: null, fin: null, fechas: 0, fechasSet: new Set() };
+            return calendario[sid];
+          }
+
+          // devuelve 0=lunes, 1=martes ... 6=domingo (mismo orden que el array dias)
+          function diaSemana(fecha) {
+            const d = new Date(+fecha.slice(0, 4), +fecha.slice(4, 6) - 1, +fecha.slice(6, 8));
+            return (d.getDay() + 6) % 7;
+          }
+
+          try {
+            let n = 0;
+            leerCSV('gtfs_data/calendar.txt').forEach(r => {
+              if (!r.service_id) return;
+              const c = calendarioDe(r.service_id);
+              [r.monday, r.tuesday, r.wednesday, r.thursday, r.friday, r.saturday, r.sunday].forEach((x, i) => { if (x === '1') c.dias[i] = true; });
+              if (r.start_date && (!c.inicio || r.start_date < c.inicio)) c.inicio = r.start_date;
+              if (r.end_date && (!c.fin || r.end_date > c.fin)) c.fin = r.end_date;
+              n++;
+            });
+            console.log('calendar.txt: ' + n + ' servicios');
+          } catch (e) { console.log('Sin calendar.txt'); }
+
+          let globalInicio = null, globalFin = null;
+          try {
+            let filas = 0;
+            leerCSV('gtfs_data/calendar_dates.txt').forEach(r => {
+              if (r.exception_type !== '1') return; // 1 = dia añadido, 2 = dia quitado
+              const f = (r.date || '').trim();
+              if (f.length !== 8 || !r.service_id) return;
+              const c = calendarioDe(r.service_id);
+              c.dias[diaSemana(f)] = true;
+              c.fechas++;
+              c.fechasSet.add(f);
+              if (!c.inicio || f < c.inicio) c.inicio = f;
+              if (!c.fin || f > c.fin) c.fin = f;
+              if (!globalInicio || f < globalInicio) globalInicio = f;
+              if (!globalFin || f > globalFin) globalFin = f;
+              filas++;
+            });
+            console.log('calendar_dates.txt: ' + filas + ' fechas leidas');
+          } catch (e) { console.log('Sin calendar_dates.txt'); }
+
+          // ------------------------------------------------------------
+          // ACTIVIDAD POR FECHA EXACTA (no por dia de la semana)
+          // Antes se miraba si un service_id tenia ALGUNA fecha en sabado o
+          // domingo para etiquetarlo "cap de setmana". Eso falla cuando un
+          // mismo service_id mezcla un patron semanal real con fechas sueltas
+          // de cierres puntuales que a veces caen entre semana (caso real:
+          // D20, 21 fechas repartidas por varios dias distintos, no un
+          // patron fijo). La fecha exacta de hoy es un dato mas fiable.
+          // ------------------------------------------------------------
+          function diaHoyBarcelona() {
+            // 0=lunes ... 6=domingo, mismo orden que el array `dias`
+            const fmt = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Madrid', weekday: 'short' });
+            const map = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+            return map[fmt.format(new Date())];
+          }
+          function hoyStrBarcelona() {
+            const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' });
+            return fmt.format(new Date()).replace(/-/g, '');
+          }
+          const HOY_STR = hoyStrBarcelona();
+          console.log('fecha de hoy en Barcelona: ' + HOY_STR + ' (' + ['lunes','martes','miercoles','jueves','viernes','sabado','domingo'][diaHoyBarcelona()] + ')');
+          // Hora local exacta de ESTA ejecucion. Junto con las fechas DATA que
+          // se imprimen mas abajo, sirve para saber a que hora publica TMB de
+          // verdad los datos del dia: cuando una ejecucion a las 04:11 traiga
+          // ya la fecha de hoy y la de las 02:11 todavia la de ayer, la
+          // ventana esta entre esas dos.
+          console.log('hora local de esta ejecucion: ' + new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', dateStyle: 'short', timeStyle: 'medium' }).format(new Date()));
+
+          // Activo hoy si CUALQUIERA de los service_id del grupo tiene la
+          // fecha exacta de hoy en sus excepciones (caso normal, casi todo
+          // viene de calendar_dates.txt), o si cae dentro de un patron
+          // semanal de calendar.txt (los 4 servicios raros que lo usan). Si
+          // no hay datos de calendario para ninguno, no se arriesga a
+          // ocultarla: se deja visible por precaucion.
+          function activoHoy(servicios) {
+            if (!servicios.length) return true;
+            let algunaConDatos = false;
+            for (const sid of servicios) {
+              const c = calendario[sid];
+              if (!c) continue;
+              algunaConDatos = true;
+              if (c.fechasSet && c.fechasSet.has(HOY_STR)) return true;
+              // El patron semanal de calendar.txt solo sirve de respaldo si este
+              // service_id NO tiene ninguna fecha suelta en calendar_dates.txt
+              // (los 4 servicios raros que van solo por calendar.txt). Si tiene
+              // fechas sueltas, esas SON la fuente de verdad: no hay que inventar
+              // un patron semanal que no existe solo porque alguna de esas fechas
+              // cayera en el mismo dia de la semana que hoy (caso real: D20,
+              // service 9149, tiene una fecha en lunes pero no era HOY).
+              if (c.fechas === 0) {
+                const hoyIdx = diaHoyBarcelona();
+                if (c.dias[hoyIdx] && c.inicio && c.fin && HOY_STR >= c.inicio && HOY_STR <= c.fin) return true;
+              }
+            }
+            return !algunaConDatos;
+          }
+
+          console.log('servicios con calendario utilizable: ' + Object.keys(calendario).length);
+
+          function diasEntre(a, b) {
+            if (!a || !b || a.length !== 8 || b.length !== 8) return 0;
+            const f = s => new Date(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
+            return Math.round((f(b) - f(a)) / 86400000);
+          }
+
+          const DURACION_GLOBAL = diasEntre(globalInicio, globalFin);
+          console.log('periodo cubierto por el GTFS: ' + globalInicio + ' -> ' + globalFin + ' (' + DURACION_GLOBAL + ' dias)');
+
+          function etiquetaCalendario(services) {
+            const dias = [false, false, false, false, false, false, false];
+            let minInicio = null, maxFin = null, hay = false;
+            services.forEach(s => {
+              const c = calendario[s];
+              if (!c) return;
+              hay = true;
+              c.dias.forEach((d, i) => { if (d) dias[i] = true; });
+              if (c.inicio && (!minInicio || c.inicio < minInicio)) minInicio = c.inicio;
+              if (c.fin && (!maxFin || c.fin > maxFin)) maxFin = c.fin;
+            });
+            if (!hay) return '';
+            const laborables = dias.slice(0, 5).some(Boolean);
+            const finde = dias[5] || dias[6];
+
+            const partes = [];
+            if (finde && !laborables) partes.push('cap de setmana');
+            else if (laborables && !finde) partes.push('feiners');
+
+            // "Temporada" ya NO se mide en dias absolutos: con calendar_dates.txt
+            // las fechas solo cubren el periodo del GTFS de esta semana, asi que
+            // todo parecia de temporada. Ahora se compara contra ese periodo: solo
+            // es de temporada si el servicio cubre bastante menos que el resto.
+            const duracion = diasEntre(minInicio, maxFin);
+            if (DURACION_GLOBAL > 30 && duracion < DURACION_GLOBAL * 0.6) partes.push('temporada');
+
+            return partes.length ? ' (' + partes.join(', ') + ')' : '';
+          }
+
+          const tripsRows = leerCSV('gtfs_data/trips.txt');
+          const tripCounts = {};
+          const grupoDeShape = sid => sid.split('.').slice(0, -1).join('.');
+
+          const tripInfo = {};
+          const serviciosPorGrupo = {};
+          tripsRows.forEach(r => {
+            if (!routes[r.route_id] || !r.shape_id) return;
+            tripCounts[r.shape_id] = (tripCounts[r.shape_id] || 0) + 1;
+            const name = routes[r.route_id];
+            const grupo = grupoDeShape(r.shape_id);
+            const key = name + '|' + grupo + '|' + r.direction_id;
+            if (!tripInfo[key]) tripInfo[key] = { name, grupo, direction: r.direction_id, shape_id: r.shape_id, headsign: r.trip_headsign || '' };
+            const gk = name + '|' + grupo;
+            if (!serviciosPorGrupo[gk]) serviciosPorGrupo[gk] = new Set();
+            serviciosPorGrupo[gk].add(r.service_id);
+          });
+
+          const lineGroups = {};
+          Object.values(tripInfo).forEach(({ name, grupo, direction, shape_id, headsign }) => {
+            if (!lineGroups[name]) lineGroups[name] = {};
+            if (!lineGroups[name][grupo]) lineGroups[name][grupo] = {};
+            lineGroups[name][grupo][direction === '0' ? 'ida' : 'vuelta'] = { shape_id, headsign };
+          });
+
+          const neededShapes = new Set();
+          Object.values(lineGroups).forEach(grupos => Object.values(grupos).forEach(g => {
+            if (g.ida) neededShapes.add(g.ida.shape_id);
+            if (g.vuelta) neededShapes.add(g.vuelta.shape_id);
+          }));
+
+          const shapeRowsByShape = {};
+          leerCSV('gtfs_data/shapes.txt').forEach(r => {
+            if (!neededShapes.has(r.shape_id)) return;
+            if (!shapeRowsByShape[r.shape_id]) shapeRowsByShape[r.shape_id] = [];
+            shapeRowsByShape[r.shape_id].push({
+              seq: parseInt(r.shape_pt_sequence, 10) || 0,
+              lat: parseFloat(r.shape_pt_lat),
+              lon: parseFloat(r.shape_pt_lon)
+            });
+          });
+
+          const shapePoints = {};
+          Object.entries(shapeRowsByShape).forEach(([sid, pts]) => {
+            pts.sort((a, b) => a.seq - b.seq);
+            shapePoints[sid] = pts.map(p => [p.lat, p.lon]);
+          });
+
+          const gtfs = {};
+          Object.entries(lineGroups).forEach(([name, grupos]) => {
+            const variantes = [];
+            Object.entries(grupos).forEach(([grupo, g]) => {
+              const idaPts = g.ida ? shapePoints[g.ida.shape_id] : null;
+              const vueltaPts = g.vuelta ? shapePoints[g.vuelta.shape_id] : null;
+              if (!idaPts && !vueltaPts) return;
+              const headsign = (g.ida && g.ida.headsign) || (g.vuelta && g.vuelta.headsign) || '';
+              const viajes = (g.ida ? (tripCounts[g.ida.shape_id] || 0) : 0) + (g.vuelta ? (tripCounts[g.vuelta.shape_id] || 0) : 0);
+              const serviciosGrupo = Array.from(serviciosPorGrupo[name + '|' + grupo] || []);
+              const cal = etiquetaCalendario(serviciosGrupo);
+              const activaHoy = activoHoy(serviciosGrupo);
+              variantes.push({ headsign, viajes, cal, activaHoy, ida: idaPts || null, vuelta: vueltaPts || null,
+                shapeIda: (g.ida && g.ida.shape_id) || '', shapeVuelta: (g.vuelta && g.vuelta.shape_id) || '' });
+            });
+            if (!variantes.length) return;
+
+            const dedupMap = new Map();
+            variantes.forEach(v => {
+              const clave = JSON.stringify(v.ida) + '|' + JSON.stringify(v.vuelta);
+              const ex = dedupMap.get(clave);
+              if (ex) {
+                ex.viajes += v.viajes;
+                if (!ex.headsign && v.headsign) ex.headsign = v.headsign;
+                ex.activaHoy = ex.activaHoy || v.activaHoy;
+              } else dedupMap.set(clave, v);
+            });
+            const unicas = Array.from(dedupMap.values());
+            unicas.sort((a, b) => b.viajes - a.viajes);
+
+            // Ya no se pone el comodin "Reforç" a las variantes sin destino o con
+            // destino repetido: mas abajo se les asigna el nombre de su ultima
+            // parada real, que es lo que de verdad las distingue.
+            gtfs[name] = { variantes: unicas.map(v => ({
+              headsign: v.headsign, cal: v.cal, activaHoy: v.activaHoy, ida: v.ida, vuelta: v.vuelta,
+              shapeIda: v.shapeIda, shapeVuelta: v.shapeVuelta
+            })) };
+          });
+
+          // Vallcarca (V19): su vuelta no existe como shape propio en el GTFS
+          if (gtfs['V19']) {
+            const vs = gtfs['V19'].variantes;
+            const vallcarca = vs.find(v => v.headsign === 'Vallcarca');
+            const larga = vs.find(v => v.ida && v.vuelta && v.ida.length > 600);
+            if (vallcarca && !vallcarca.vuelta && larga && larga.vuelta) {
+              const corte = [41.41234, 2.1656];
+              let idx = 0, mejor = Infinity;
+              larga.vuelta.forEach((p, i) => {
+                const d = Math.hypot(p[0] - corte[0], p[1] - corte[1]);
+                if (d < mejor) { mejor = d; idx = i; }
+              });
+              vallcarca.vuelta = larga.vuelta.slice(0, idx + 1);
+              console.log('Vallcarca: vuelta reconstruida (' + vallcarca.vuelta.length + ' pts)');
+            }
+          }
+
+          // viajes cortos dentro del mismo shape_id
+          const stopCoords = {}, stopNames = {};
+          leerCSV('gtfs_data/stops.txt').forEach(r => {
+            stopCoords[r.stop_id] = [parseFloat(r.stop_lat), parseFloat(r.stop_lon)];
+            stopNames[r.stop_id] = (r.stop_name || '').trim();
+          });
+
+          const tripMeta = {};
+          tripsRows.forEach(r => {
+            if (!routes[r.route_id] || !r.shape_id) return;
+            tripMeta[r.trip_id] = { shape_id: r.shape_id, direction: r.direction_id, name: routes[r.route_id], headsign: r.trip_headsign || '', service: r.service_id };
+          });
+
+          const tripStopCount = {}, tripFirstStop = {}, tripLastStop = {};
+          leerCSV('gtfs_data/stop_times.txt').forEach(r => {
+            if (!tripMeta[r.trip_id]) return;
+            tripStopCount[r.trip_id] = (tripStopCount[r.trip_id] || 0) + 1;
+            const seq = parseInt(r.stop_sequence, 10) || 0;
+            if (!tripFirstStop[r.trip_id] || seq < tripFirstStop[r.trip_id].seq) tripFirstStop[r.trip_id] = { seq, stop_id: r.stop_id };
+            if (!tripLastStop[r.trip_id] || seq > tripLastStop[r.trip_id].seq) tripLastStop[r.trip_id] = { seq, stop_id: r.stop_id };
+          });
+
+          const tripsPorShape = {};
+          Object.entries(tripMeta).forEach(([tid, meta]) => {
+            const n = tripStopCount[tid] || 0;
+            if (!n) return;
+            if (!tripsPorShape[meta.shape_id]) tripsPorShape[meta.shape_id] = [];
+            tripsPorShape[meta.shape_id].push({ tid, n });
+          });
+
+          // Ultima parada real de cada shape. Se toma el viaje con MAS paradas de
+          // ese shape, no uno cualquiera, para no quedarnos con el final de un
+          // servicio corto.
+          const mejorTripDeShape = {};
+          Object.entries(tripMeta).forEach(([tid, meta]) => {
+            const n = tripStopCount[tid] || 0;
+            if (!n) return;
+            const actual = mejorTripDeShape[meta.shape_id];
+            if (!actual || n > actual.n) mejorTripDeShape[meta.shape_id] = { tid, n };
+          });
+          const terminalDeShape = {};
+          Object.entries(mejorTripDeShape).forEach(([sid, x]) => {
+            const ult = tripLastStop[x.tid];
+            if (ult && stopNames[ult.stop_id]) terminalDeShape[sid] = stopNames[ult.stop_id];
+          });
+          Object.values(gtfs).forEach(linea => linea.variantes.forEach(v => {
+            v.terminal = (v.shapeIda && terminalDeShape[v.shapeIda]) || (v.shapeVuelta && terminalDeShape[v.shapeVuelta]) || '';
+          }));
+
+          function indiceMasCercano(coord, puntos) {
+            let idx = 0, mejor = Infinity;
+            puntos.forEach((p, i) => {
+              const d = Math.hypot(p[0] - coord[0], p[1] - coord[1]);
+              if (d < mejor) { mejor = d; idx = i; }
+            });
+            return { idx, dist: mejor };
+          }
+
+          // ------------------------------------------------------------
+          // VARIANTES "(curta)"
+          // Antes bastaba con 5 viajes cortos cualesquiera dentro del shape, y
+          // colaban salidas sueltas (D20: 1 viaje frente a 184; V19: 9 frente a
+          // 260; 62: 2 frente a 129). Ahora los viajes cortos se agrupan por
+          // recorrido real (misma primera parada, misma ultima parada y mismo
+          // numero de paradas) y se exige que el grupo llegue al 15% de los
+          // viajes del recorrido completo. Sube o baja MINIMO_PORCENTAJE_VIAJES
+          // si hace falta afinar.
+          // ------------------------------------------------------------
+          const cortas = {};
+          const MINIMO_PORCENTAJE_VIAJES = 0.15;
+          const MINIMO_VIAJES_ABSOLUTO = 3;
+
+          Object.entries(tripsPorShape).forEach(([shapeId, lista]) => {
+            if (lista.length < 2) return;
+            const maxN = Math.max(...lista.map(x => x.n));
+            const viajesCompletos = lista.filter(x => x.n >= maxN * 0.85).length;
+            const cand = lista.filter(x => x.n < maxN * 0.85 && (maxN - x.n) >= 3);
+            if (!cand.length) return;
+
+            const grupos = new Map();
+            cand.forEach(x => {
+              const pri = tripFirstStop[x.tid] && tripFirstStop[x.tid].stop_id;
+              const ult = tripLastStop[x.tid] && tripLastStop[x.tid].stop_id;
+              if (!pri || !ult) return;
+              const clave = pri + '>' + ult + '|' + x.n;
+              if (!grupos.has(clave)) grupos.set(clave, []);
+              grupos.get(clave).push(x);
+            });
+            if (!grupos.size) return;
+
+            const nombreLinea = (tripMeta[cand[0].tid] && tripMeta[cand[0].tid].name) || shapeId;
+            const umbral = Math.max(MINIMO_VIAJES_ABSOLUTO, Math.ceil(viajesCompletos * MINIMO_PORCENTAJE_VIAJES));
+            const validos = Array.from(grupos.values()).filter(g => g.length >= umbral);
+
+            if (!validos.length) {
+              const mayor = Math.max(...Array.from(grupos.values()).map(g => g.length));
+              console.log('curta descartada en ' + nombreLinea + ': el mejor grupo tiene ' + mayor + ' viaje(s), umbral ' + umbral + ' (recorrido completo: ' + viajesCompletos + ' viajes)');
+              return;
+            }
+
+            validos.sort((a, b) => b.length - a.length || a[0].n - b[0].n);
+            const grupoCorto = validos[0];
+            const corto = grupoCorto[0];
+
+            const puntos = shapePoints[shapeId];
+            if (!puntos || puntos.length < 2) return;
+            const cp = tripFirstStop[corto.tid] && stopCoords[tripFirstStop[corto.tid].stop_id];
+            const cu = tripLastStop[corto.tid] && stopCoords[tripLastStop[corto.tid].stop_id];
+            if (!cp || !cu) return;
+            const ini = indiceMasCercano(cp, puntos), fin = indiceMasCercano(cu, puntos);
+            if (ini.dist > 0.005 || fin.dist > 0.005 || fin.idx <= ini.idx) return;
+            const rec = puntos.slice(ini.idx, fin.idx + 1);
+            if (rec.length < 2) return;
+
+            const meta = tripMeta[corto.tid];
+            const servicios = grupoCorto.map(x => tripMeta[x.tid] && tripMeta[x.tid].service).filter(Boolean);
+            const key = meta.name + '|' + grupoDeShape(shapeId);
+            if (!cortas[key]) cortas[key] = { name: meta.name, headsign: (meta.headsign || '').trim() + ' (curta)', cal: etiquetaCalendario(servicios), activaHoy: activoHoy(servicios), proporcion: 1 };
+            else cortas[key].activaHoy = cortas[key].activaHoy || activoHoy(servicios);
+            cortas[key][meta.direction === '0' ? 'ida' : 'vuelta'] = rec;
+            cortas[key].proporcion = Math.min(cortas[key].proporcion, rec.length / puntos.length);
+            console.log('curta aceptada en ' + meta.name + ': ' + grupoCorto.length + ' viajes, umbral ' + umbral + ' (recorrido completo: ' + viajesCompletos + ' viajes)');
+          });
+
+          // Una "(curta)" solo se publica si tiene IDA Y VUELTA y si cubre al menos
+          // el 30% del recorrido completo. Las que salian con un solo sentido o con
+          // un trozo minusculo se veian en la app como media raya con todas las
+          // paradas de la linea encima (caso de la 33 y la 47).
+          const MINIMO_PROPORCION_CURTA = 0.30;
+          Object.values(cortas).forEach(v => {
+            if (!gtfs[v.name]) return;
+            if (!v.ida || !v.vuelta) {
+              console.log('curta de ' + v.name + ' descartada: solo tiene un sentido');
+              return;
+            }
+            if (v.proporcion < MINIMO_PROPORCION_CURTA) {
+              console.log('curta de ' + v.name + ' descartada: solo cubre el ' + Math.round(v.proporcion * 100) + '% del recorrido');
+              return;
+            }
+            console.log('curta de ' + v.name + ' publicada: cubre el ' + Math.round(v.proporcion * 100) + '% del recorrido');
+            gtfs[v.name].variantes.push({ headsign: v.headsign, cal: v.cal, activaHoy: v.activaHoy, ida: v.ida, vuelta: v.vuelta });
+          });
+
+          console.log('GTFS procesado:', Object.keys(gtfs).length, 'lineas');
+
+          // ============================================================
+          // PARTE 2 - API EN VIVO (recorrido principal, al dia)
+          // ============================================================
+
+          const LAT0 = 41.40, MX = 111320 * Math.cos(LAT0 * Math.PI / 180), MY = 110540;
+          const aXY = c => [c[0] * MX, c[1] * MY];
+          const dormir = ms => new Promise(r => setTimeout(r, ms));
+
+          // Contadores de lo que ha dado la API en esta ejecucion. Se guardan
+          // fuera de construirDesdeAPI() porque la comprobacion de seguridad
+          // del final los necesita para decidir si el archivo es publicable.
+          const statsAPI = { recibidas: 0, sinParadas: 0, unSentido: 0, sinGeometria: 0, sinTrazadoUtil: 0, listadoOK: false };
+
+          // ------------------------------------------------------------
+          // DATOS FIJOS PARA LA WEB (09/10/2026)
+          // La lista de lineas y las paradas de cada linea ya se piden aqui
+          // para separar ida y vuelta. Se aprovechan para dejar unos archivos
+          // pequenos en el repo de datos (carpeta web): la version web los
+          // lee de ahi en vez de pedirselos al Worker de Cloudflare, y asi
+          // gasta muchas menos peticiones del plan gratuito. Solo se guardan
+          // los campos que usa la app. Si algo de esto fallara, NO impide
+          // publicar los trazados (va todo dentro de try/catch).
+          // ------------------------------------------------------------
+          const datosWeb = { lineas: null, parades: {} };
+
+          function guardarParadasWeb(codiLinia, pj) {
+            try {
+              if (!pj || !Array.isArray(pj.features)) return;
+              datosWeb.parades[String(codiLinia)] = {
+                features: pj.features
+                  .filter(f => f && f.geometry && Array.isArray(f.geometry.coordinates))
+                  .map(f => {
+                    const q = f.properties || {};
+                    const props = {};
+                    ['CODI_PARADA', 'NOM_PARADA', 'DESC_PARADA', 'ORDRE', 'ID_SENTIT', 'DESC_SENTIT'].forEach(k => {
+                      if (q[k] !== undefined && q[k] !== null) props[k] = q[k];
+                    });
+                    return { type: 'Feature', geometry: { type: f.geometry.type || 'Point', coordinates: f.geometry.coordinates }, properties: props };
+                  })
+              };
+            } catch (e) {
+              console.log('AVISO datos web: paradas de ' + codiLinia + ' no guardadas: ' + e.message);
+            }
+          }
+
+          function escribirDatosWeb() {
+            try {
+              if (!datosWeb.lineas || !datosWeb.lineas.features.length) {
+                console.log('AVISO datos web: sin lista de lineas, no se escriben');
+                return;
+              }
+              fs.mkdirSync('datos_web/parades', { recursive: true });
+              fs.writeFileSync('datos_web/lineas.json', JSON.stringify(datosWeb.lineas));
+              let n = 0;
+              for (const [codi, d] of Object.entries(datosWeb.parades)) {
+                if (!/^[0-9]{1,6}$/.test(codi)) continue;
+                fs.writeFileSync('datos_web/parades/' + codi + '.json', JSON.stringify(d));
+                n++;
+              }
+              console.log('Datos web: lista de ' + datosWeb.lineas.features.length + ' lineas y paradas de ' + n + ' lineas');
+
+              // TODAS LAS PARADAS JUNTAS (31/10/2026): para pintarlas en gris
+              // en el mapa al acercarse, sin tener que elegir línea. Una fila
+              // por parada: [código, nombre, lon, lat, "líneas que pasan"].
+              const nomDe = {};
+              for (const f of datosWeb.lineas.features) {
+                const q = f.properties || {};
+                nomDe[String(q.CODI_LINIA)] = String(q.NOM_LINIA || q.CODI_LINIA);
+              }
+              const todas = new Map();
+              for (const [codi, d] of Object.entries(datosWeb.parades)) {
+                for (const f of d.features) {
+                  const q = f.properties || {};
+                  const cp = String(q.CODI_PARADA ?? '');
+                  const c = f.geometry && f.geometry.coordinates;
+                  if (!cp || !Array.isArray(c) || c.length < 2) continue;
+                  let e = todas.get(cp);
+                  if (!e) {
+                    e = { n: String(q.NOM_PARADA || q.DESC_PARADA || ''), lon: Math.round(c[0] * 1e6) / 1e6, lat: Math.round(c[1] * 1e6) / 1e6, l: new Set() };
+                    todas.set(cp, e);
+                  }
+                  e.l.add(nomDe[codi] || codi);
+                }
+              }
+              // Paradas de los OTROS operadores del AMB (31/10/2026). El AMB
+              // usa el mismo código que TMB, relleno con ceros (001230 =
+              // 1230): si la parada ya es de TMB se le suman sus líneas; si
+              // no, se añade marcada como "a" (se pinta en azul).
+              try {
+                const leerCsv = (ruta) => {
+                  if (!fs.existsSync(ruta)) return null;
+                  const lineas = fs.readFileSync(ruta, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(Boolean);
+                  const partir = (l) => {
+                    const out = []; let cur = ''; let q = false;
+                    for (let i = 0; i < l.length; i++) {
+                      const ch = l[i];
+                      if (q) { if (ch === '"') { if (l[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+                      else if (ch === '"') q = true;
+                      else if (ch === ',') { out.push(cur); cur = ''; }
+                      else cur += ch;
+                    }
+                    out.push(cur); return out;
+                  };
+                  const cab = partir(lineas[0]).map(x => x.trim());
+                  return { cab, filas: lineas.slice(1).map(partir) };
+                };
+                const st = leerCsv('amb_gtfs/stops.txt');
+                if (!st) throw new Error('sin stops.txt del AMB');
+                const rt = leerCsv('amb_gtfs/routes.txt');
+                const tr = leerCsv('amb_gtfs/trips.txt');
+                const sti = leerCsv('amb_gtfs/stop_times.txt');
+                const col = (t, n) => t.cab.indexOf(n);
+                const nomRuta = {};
+                if (rt) for (const f of rt.filas) nomRuta[f[col(rt, 'route_id')]] = f[col(rt, 'route_short_name')] || f[col(rt, 'route_id')];
+                const rutaViaje = {};
+                if (tr) for (const f of tr.filas) rutaViaje[f[col(tr, 'trip_id')]] = f[col(tr, 'route_id')];
+                const lineasParada = {};
+                if (sti) {
+                  const cT = col(sti, 'trip_id'), cS = col(sti, 'stop_id');
+                  for (const f of sti.filas) {
+                    const r = nomRuta[rutaViaje[f[cT]]];
+                    if (!r) continue;
+                    (lineasParada[f[cS]] = lineasParada[f[cS]] || new Set()).add(r);
+                  }
+                }
+                const cId = col(st, 'stop_id'), cNom = col(st, 'stop_name'), cLat = col(st, 'stop_lat'), cLon = col(st, 'stop_lon'), cTipo = col(st, 'location_type');
+                let nuevas = 0, compartidas = 0;
+                for (const f of st.filas) {
+                  if (cTipo >= 0 && f[cTipo] && f[cTipo] !== '0') continue;
+                  const id = String(f[cId] || '').trim();
+                  const lat = Number(f[cLat]), lon = Number(f[cLon]);
+                  if (!id || !isFinite(lat) || !isFinite(lon)) continue;
+                  const cp = /^[0-9]+$/.test(id) ? String(parseInt(id, 10)) : id;
+                  const ls = lineasParada[id] || new Set();
+                  const e = todas.get(cp);
+                  if (e) { ls.forEach(x => e.l.add(x)); compartidas++; continue; }
+                  // Parada del AMB por la que no pasa ninguna línea: no se pinta.
+                  if (ls.size === 0) continue;
+                  todas.set(cp, { n: String(f[cNom] || ''), lon: Math.round(lon * 1e6) / 1e6, lat: Math.round(lat * 1e6) / 1e6, l: new Set(ls), amb: true });
+                  nuevas++;
+                }
+                console.log('Datos web: paradas AMB, ' + nuevas + ' nuevas y ' + compartidas + ' compartidas con TMB');
+              } catch (e) {
+                console.log('AVISO datos web: paradas del AMB no añadidas: ' + e.message);
+                // Se recuperan las del AMB del archivo publicado anterior.
+                try {
+                  const previo = JSON.parse(fs.readFileSync('amb_previo.json', 'utf8'));
+                  let n = 0;
+                  for (const r of previo) {
+                    if (!Array.isArray(r) || r[5] !== 'a' || todas.has(String(r[0]))) continue;
+                    todas.set(String(r[0]), { n: String(r[1] || ''), lon: r[2], lat: r[3], l: new Set(String(r[4] || '').split(',').filter(Boolean)), amb: true });
+                    n++;
+                  }
+                  console.log('Datos web: ' + n + ' paradas del AMB recuperadas de la versión anterior');
+                } catch (e2) {
+                  console.log('AVISO datos web: tampoco hay copia anterior de las del AMB: ' + e2.message);
+                }
+              }
+              const filas = [...todas.entries()].map(([cp, e]) => e.amb
+                ? [cp, e.n, e.lon, e.lat, [...e.l].sort().join(','), 'a']
+                : [cp, e.n, e.lon, e.lat, [...e.l].sort().join(',')]);
+              fs.writeFileSync('datos_web/paradas_todas.json', JSON.stringify(filas));
+              console.log('Datos web: ' + filas.length + ' paradas en paradas_todas.json');
+            } catch (e) {
+              console.log('AVISO datos web: no se pudieron escribir: ' + e.message);
+            }
+          }
+
+          async function traer(url) {
+            for (let i = 0; i < 3; i++) {
+              try { const r = await fetch(url); if (r.ok) return await r.json(); } catch (e) {}
+              await dormir(800);
+            }
+            return null;
+          }
+
+          function distSeg(p, a, b) {
+            const vx = b[0]-a[0], vy = b[1]-a[1], wx = p[0]-a[0], wy = p[1]-a[1];
+            const l2 = vx*vx + vy*vy;
+            let t = l2 === 0 ? 0 : (wx*vx + wy*vy)/l2;
+            t = Math.max(0, Math.min(1, t));
+            return { dist: Math.hypot(p[0]-(a[0]+t*vx), p[1]-(a[1]+t*vy)), t };
+          }
+
+          // ------------------------------------------------------------
+          // TRAMOS ADICIONALES DE LA API (caso H12, 05/11/2026)
+          // La API puede enviar mas de un tramo en una misma linea. El mas
+          // largo es el recorrido principal, que no se toca. Los demas se
+          // publican tal cual en su propia pestaña. El de la H12 (Pl. Cerdà -
+          // Glòries) es un refuerzo, segun Alberto 05/11/2026.
+          // Vienen como circuito cerrado: si lleva un bucle para dar la
+          // vuelta, ese bucle ya cuenta como vuelta (decidido por Alberto).
+          // Si no lo lleva, se parte en el punto mas lejano del inicio.
+          // ------------------------------------------------------------
+          const NOMBRES_TRAMOS_API = { H12: 'Reforç' };
+
+          function partirCircuito(t) {
+            if (!Array.isArray(t) || t.length < 2) return null;
+            const xy = t.map(c => [c[0] * MX, c[1] * MY]);
+            let lejos = 0, maxD = -1;
+            xy.forEach((q, i) => {
+              const d = Math.hypot(q[0] - xy[0][0], q[1] - xy[0][1]);
+              if (d > maxD) { maxD = d; lejos = i; }
+            });
+            const acum = [0];
+            for (let i = 1; i < xy.length; i++) acum[i] = acum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
+            let corte = lejos, nace = -1;
+            for (let j = lejos + 1; j < xy.length; j++) {
+              let mejor = Infinity;
+              // Los ultimos 300 m recorridos no cuentan: seria el propio tramo por el que acaba de pasar
+              for (let k = 1; k <= lejos; k++) {
+                if (acum[j] - acum[k] <= 300) continue;
+                const d = distSeg(xy[j], xy[k - 1], xy[k]).dist;
+                if (d < mejor) { mejor = d; nace = k; }
+              }
+              if (mejor < 30) { corte = j; break; }
+              nace = -1;
+            }
+            const aLatLon = c => [c[1], c[0]];
+            const parte = nace > 0 ? nace - 1 : corte;
+            return { ida: t.slice(0, parte + 1).map(aLatLon), vuelta: t.slice(parte).map(aLatLon) };
+          }
+
+          async function construirDesdeAPI() {
+            const lista = await traer(BASE + '?' + APP);
+            if (!lista) { console.log('AVISO: no se pudo leer el listado de la API'); return {}; }
+            const lineas = lista.features || [];
+            try {
+              datosWeb.lineas = {
+                features: lineas.map(f => {
+                  const q = (f && f.properties) || {};
+                  return { type: 'Feature', properties: { CODI_LINIA: q.CODI_LINIA, NOM_LINIA: q.NOM_LINIA, DESC_LINIA: q.DESC_LINIA } };
+                }).filter(f => f.properties.CODI_LINIA != null && f.properties.NOM_LINIA != null)
+              };
+            } catch (e) {
+              console.log('AVISO datos web: lista de lineas no guardada: ' + e.message);
+            }
+            statsAPI.listadoOK = true;
+            statsAPI.recibidas = lineas.length;
+            console.log('Lineas recibidas de la API:', lineas.length);
+
+            const salida = {};
+            let sinParadas = 0, sinGeometria = 0, sinTrazadoUtil = 0, unSentido = 0;
+            // Cada linea de la API trae un campo DATA con la fecha de la
+            // version del dato que esta en vigor. Se cuentan las distintas
+            // fechas para ver si TMB ya ha publicado lo de hoy o sigue
+            // sirviendo lo de ayer.
+            const fechasAPI = {};
+            for (const f of lineas) {
+              const p = f.properties;
+              const nom = String(p.NOM_LINIA);
+              const fdata = String(p.DATA ?? 'sin DATA');
+              fechasAPI[fdata] = (fechasAPI[fdata] || 0) + 1;
+              const g = f.geometry;
+              if (!g || !g.coordinates || !g.coordinates.length) { sinGeometria++; console.log('linea ' + nom + ' descartada: la API no trae geometria'); continue; }
+
+              const tramos = g.type === 'MultiLineString' ? g.coordinates : [g.coordinates];
+              let bruto = tramos[0];
+              for (const t of tramos) if (t.length > bruto.length) bruto = t;
+
+              const pj = await traer(BASE + '/' + p.CODI_LINIA + '/parades?' + APP);
+              guardarParadasWeb(p.CODI_LINIA, pj);
+              await dormir(120);
+              const paradas = ((pj && pj.features) || []);
+
+              // ------------------------------------------------------------
+              // LINEAS SIN PARADAS EN LA API (caso Bus Turistic 100/101/102/103)
+              // El proceso normal parte el trazado en ida y vuelta proyectando
+              // las paradas de la linea sobre el. Los servicios que no publican
+              // paradas en /parades (el Bus Turistic no esta en ningun GTFS ni
+              // tiene paradas en este endpoint) se caian aqui con un `continue`,
+              // desaparecian del .gtfsdata y la app se quedaba con un trazado
+              // manual antiguo que nunca se actualizaba (detectado 18/09/2026:
+              // desvio por afectacion aplicado en todas las lineas menos la 101).
+              // Ahora, en vez de tirarlas, se usa el trazado crudo del GeoJSON
+              // tal cual lo da la API: sin separar sentidos, pero AL DIA.
+              //
+              // OJO: esta rama tambien salta si la peticion de /parades FALLA
+              // (TMB caida un momento). Por eso la comprobacion del final
+              // vigila que el numero de lineas que caen aqui no se dispare:
+              // lo normal son 4 sin paradas + 1 de un solo sentido.
+              // ------------------------------------------------------------
+              if (!paradas.length) {
+                const tramosLatLon = tramos
+                  .map(t => t.map(c => [c[1], c[0]]))   // la API da [lon,lat], la app usa [lat,lon]
+                  .filter(t => t.length >= 2)
+                  .sort((a, b) => b.length - a.length);
+                if (!tramosLatLon.length) {
+                  sinTrazadoUtil++;
+                  console.log('linea ' + nom + ' descartada: sin paradas en la API y sin trazado utilizable');
+                  continue;
+                }
+                salida[nom] = {
+                  headsign: p.DESTI_LINIA || p.DESC_LINIA || nom,
+                  terminal: '',
+                  ida: tramosLatLon[0],
+                  vuelta: tramosLatLon[1] || null
+                };
+                sinParadas++;
+                console.log('linea ' + nom + ': sin paradas en la API, se usa el trazado crudo de la API (' + tramosLatLon[0].length + ' pts' + (tramosLatLon[1] ? ' + ' + tramosLatLon[1].length + ' pts en el segundo tramo' : '') + ')');
+                continue;
+              }
+
+              const linea = bruto.map(aXY);
+              const acum = [0];
+              for (let i = 1; i < linea.length; i++) acum[i] = acum[i-1] + Math.hypot(linea[i][0]-linea[i-1][0], linea[i][1]-linea[i-1][1]);
+              const largo = acum[acum.length-1];
+
+              const proyectarEntre = (xy, desde, hasta) => {
+                let mejor = { dist: Infinity, along: 0 };
+                const todo = desde == null;
+                for (let i = 1; i < linea.length; i++) {
+                  if (!todo) {
+                    const a0 = acum[i-1], a1 = acum[i];
+                    const dentro = desde <= hasta ? (a1 >= desde && a0 <= hasta) : (a1 >= desde || a0 <= hasta);
+                    if (!dentro) continue;
+                  }
+                  const r = distSeg(xy, linea[i-1], linea[i]);
+                  if (r.dist < mejor.dist) {
+                    const L = Math.hypot(linea[i][0]-linea[i-1][0], linea[i][1]-linea[i-1][1]);
+                    mejor = { dist: r.dist, along: acum[i-1] + r.t*L };
+                  }
+                }
+                return mejor;
+              };
+
+              const puntoEn = along => {
+                const a = ((along % largo) + largo) % largo;
+                for (let i = 1; i < bruto.length; i++) {
+                  if (acum[i] >= a) {
+                    const tr = acum[i] - acum[i-1];
+                    const t = tr === 0 ? 0 : (a - acum[i-1]) / tr;
+                    return [bruto[i-1][0] + t*(bruto[i][0]-bruto[i-1][0]), bruto[i-1][1] + t*(bruto[i][1]-bruto[i-1][1])];
+                  }
+                }
+                return bruto[bruto.length-1];
+              };
+
+              const trozo = (desde, hasta) => {
+                const sel = [];
+                for (let i = 0; i < bruto.length; i++) {
+                  const a = acum[i];
+                  const dentro = desde <= hasta ? (a > desde && a < hasta) : (a > desde || a < hasta);
+                  if (dentro) sel.push({ i, a });
+                }
+                if (desde <= hasta) return sel.map(x => bruto[x.i]);
+                return sel.filter(x => x.a > desde).concat(sel.filter(x => x.a < hasta)).map(x => bruto[x.i]);
+              };
+
+              const encadenar = grupo => {
+                const out = [];
+                let ant = null;
+                grupo.forEach(q => {
+                  let r;
+                  if (ant == null) r = proyectarEntre(q.xy, null, null);
+                  else {
+                    const recta = Math.hypot(q.xy[0]-ant.xy[0], q.xy[1]-ant.xy[1]);
+                    const margen = Math.max(recta * 2.5 + 400, 800);
+                    r = proyectarEntre(q.xy, ant.along, (ant.along + margen) % largo);
+                    if (r.dist > 80) {
+                      const r2 = proyectarEntre(q.xy, ant.along, (ant.along + margen * 4) % largo);
+                      if (r2.dist < r.dist) r = r2;
+                    }
+                  }
+                  const item = { ...q, along: r.along };
+                  out.push(item);
+                  ant = item;
+                });
+                return out;
+              };
+
+              const crudas = paradas.map(x => ({
+                sentido: x.properties.ID_SENTIT,
+                orden: x.properties.ORDRE,
+                desti: x.properties.DESTI_SENTIT,
+                nom: (x.properties.NOM_PARADA || x.properties.DESC_PARADA || '').trim(),
+                xy: aXY(x.geometry.coordinates)
+              }));
+
+              const crudasIda = crudas.filter(m => m.sentido === 1).sort((a,b) => a.orden - b.orden);
+              const crudasVta = crudas.filter(m => m.sentido === 2).sort((a,b) => a.orden - b.orden);
+
+              // ------------------------------------------------------------
+              // LINEAS CON PARADAS EN UN SOLO SENTIDO (caso linea 90, el
+              // Bus Turistic Night Tour)
+              // El proceso normal parte el trazado en ida y vuelta encadenando
+              // las paradas de cada sentido. La 90 tiene sus 5 paradas con
+              // ID_SENTIT=2 (todas "Tornada") y ninguna en sentido 1, asi que
+              // no hay dos sentidos que separar: el recorrido entero se
+              // encadenaba sobre un solo grupo de paradas muy separadas entre
+              // si (hasta 7 km entre dos paradas consecutivas, mas que la
+              // ventana de busqueda del encadenado), se enganchaba un punto
+              // equivocado del bucle y el trazado cerraba el circuito por
+              // donde no toca, cruzando calles que no son del recorrido.
+              // En estos casos el trazado de la API ya es exactamente el
+              // recorrido (empieza en la primera parada y acaba en la
+              // ultima), asi que se usa tal cual sin reconstruir nada.
+              // ------------------------------------------------------------
+              if (crudasIda.length < 2 || crudasVta.length < 2) {
+                const tramosLatLon = tramos
+                  .map(t => t.map(c => [c[1], c[0]]))   // la API da [lon,lat], la app usa [lat,lon]
+                  .filter(t => t.length >= 2)
+                  .sort((a, b) => b.length - a.length);
+                if (!tramosLatLon.length) {
+                  sinTrazadoUtil++;
+                  console.log('linea ' + nom + ' descartada: paradas en un solo sentido y sin trazado utilizable');
+                  continue;
+                }
+                const refParadas = crudasIda.length >= 2 ? crudasIda : crudasVta;
+                salida[nom] = {
+                  headsign: (refParadas[0] && refParadas[0].desti) || p.DESTI_LINIA || nom,
+                  terminal: (refParadas.length && refParadas[refParadas.length - 1].nom) || '',
+                  ida: tramosLatLon[0],
+                  vuelta: tramosLatLon[1] || null
+                };
+                unSentido++;
+                console.log('linea ' + nom + ': paradas solo en un sentido (' + crudasIda.length + ' ida / ' + crudasVta.length + ' vuelta), se usa el trazado crudo de la API (' + tramosLatLon[0].length + ' pts)');
+                continue;
+              }
+
+              const grIda = encadenar(crudasIda);
+              const grVta = encadenar(crudasVta);
+
+              const construir = (grupo, cierre) => {
+                if (grupo.length < 2) return null;
+                const pts = [];
+                const meter = c => {
+                  const u = pts[pts.length-1];
+                  if (!u || u[0] !== c[1] || u[1] !== c[0]) pts.push([c[1], c[0]]);
+                };
+                meter(puntoEn(grupo[0].along));
+                for (let k = 0; k < grupo.length - 1; k++) {
+                  trozo(grupo[k].along, grupo[k+1].along).forEach(meter);
+                  meter(puntoEn(grupo[k+1].along));
+                }
+                if (cierre != null) {
+                  const ult = grupo[grupo.length-1];
+                  if (((cierre - ult.along + largo) % largo) < 3000) {
+                    trozo(ult.along, cierre).forEach(meter);
+                    meter(puntoEn(cierre));
+                  }
+                }
+                return pts.length >= 2 ? pts : null;
+              };
+
+              const ida = construir(grIda, grVta.length ? grVta[0].along : null);
+              const vuelta = construir(grVta, grIda.length ? grIda[0].along : null);
+              if (!ida && !vuelta) { sinTrazadoUtil++; console.log('linea ' + nom + ' descartada: con paradas pero no se pudo construir ningun sentido'); continue; }
+
+              salida[nom] = {
+                headsign: (grIda[0] && grIda[0].desti) || p.DESTI_LINIA || nom,
+                terminal: (grIda.length && grIda[grIda.length - 1].nom) || '',
+                ida, vuelta,
+                adicionales: tramos.filter(t => t !== bruto).map(partirCircuito).filter(Boolean)
+              };
+            }
+            statsAPI.sinParadas = sinParadas;
+            statsAPI.unSentido = unSentido;
+            statsAPI.sinGeometria = sinGeometria;
+            statsAPI.sinTrazadoUtil = sinTrazadoUtil;
+            console.log('fechas DATA que devuelve la API: ' + Object.entries(fechasAPI).sort((a, b) => b[1] - a[1]).map(([f, n]) => f + ' en ' + n + ' lineas').join(' | '));
+            console.log('API: ' + Object.keys(salida).length + ' lineas utilizables de ' + lineas.length + ' recibidas (' + sinParadas + ' por trazado crudo sin paradas, ' + unSentido + ' por trazado crudo con paradas de un solo sentido, ' + sinGeometria + ' sin geometria, ' + sinTrazadoUtil + ' sin trazado utilizable)');
+            return salida;
+          }
+
+          // ============================================================
+          // PARTE 3 - FUSION
+          // ============================================================
+
+          // Devuelve las polilineas de una variante (ida y vuelta por separado).
+          // Separadas a proposito: si se juntaran en una sola lista, el salto
+          // entre el final de la ida y el principio de la vuelta contaria como
+          // un segmento recto que no existe.
+          function poliXY(v) {
+            const out = [];
+            if (v.ida && v.ida.length > 1) out.push(v.ida.map(p => [p[1]*MX, p[0]*MY]));
+            if (v.vuelta && v.vuelta.length > 1) out.push(v.vuelta.map(p => [p[1]*MX, p[0]*MY]));
+            return out;
+          }
+
+          // Longitud total en metros de una variante (suma de todos sus tramos,
+          // ida y vuelta). Sirve para distinguir una variante "corta" real (que
+          // sigue el mismo recorrido pero termina antes, caso H6) de un duplicado
+          // genuino: ambas pueden solapar al 100% en cobertura() si una esta
+          // contenida dentro de la otra, pero si miden longitudes muy distintas
+          // no son la misma variante, son dos servicios reales.
+          function longitudTotal(polis) {
+            let total = 0;
+            polis.forEach(p => {
+              for (let i = 1; i < p.length; i++) total += Math.hypot(p[i][0]-p[i-1][0], p[i][1]-p[i-1][1]);
+            });
+            return total;
+          }
+
+          // Que porcentaje de los puntos de A queda a menos de 60 m del TRAZADO
+          // de B. Importante: se mide contra los segmentos de B, no contra sus
+          // vertices. El trazado que da la API tiene muy pocos vertices (la 141
+          // entera son 24 puntos de ida), asi que midiendo vertice a vertice dos
+          // recorridos identicos parecian distintos y se conservaban los dos.
+          function cobertura(polisA, polisB) {
+            if (!polisA.length || !polisB.length) return 0;
+            let dentro = 0, total = 0;
+            polisA.forEach(a => {
+              for (let i = 0; i < a.length; i += 4) {
+                total++;
+                let mejor = Infinity;
+                for (const b of polisB) {
+                  for (let j = 1; j < b.length; j++) {
+                    const d = distSeg(a[i], b[j-1], b[j]).dist;
+                    if (d < mejor) { mejor = d; if (mejor < 60) break; }
+                  }
+                  if (mejor < 60) break;
+                }
+                if (mejor < 60) dentro++;
+              }
+            });
+            return total ? dentro / total : 0;
+          }
+
+          // Una variante solo vale si cada sentido tiene trazado de verdad.
+          // La deteccion de viajes cortos del GTFS deja a veces restos de 3 o
+          // 12 puntos en un sentido (o nada), y en la app eso salia como una
+          // pestaña con paradas pero sin recorrido. Se descarta ese sentido, y
+          // si no queda ninguno, la variante entera no se añade.
+          // Si dos variantes de la misma linea acaban con el mismo texto en el
+          // selector (pasa cuando TMB repite el destino y el calendario no las
+          // distingue), se numeran para que el conductor pueda diferenciarlas.
+          function componerNombres(items) {
+            const cuenta = {};
+            items.forEach(it => { const b = (it.base || '').trim(); cuenta[b] = (cuenta[b] || 0) + 1; });
+            // Si el destino esta vacio o lo comparten dos variantes, se usa el
+            // nombre de la ultima parada real de cada una: es lo que de verdad
+            // las diferencia (109: una acaba en Mercabarna y la otra se queda
+            // en el poligono sin llegar).
+            items.forEach(it => {
+              const b = (it.base || '').trim();
+              if ((!b || cuenta[b] > 1) && it.terminal) it.base = it.terminal;
+            });
+            const usados = new Map();
+            return items.map(it => {
+              let nombre = ((it.base || 'Variant').trim() || 'Variant') + (it.cal || '');
+              if (usados.has(nombre)) {
+                const n = usados.get(nombre) + 1;
+                usados.set(nombre, n);
+                nombre = nombre + ' (' + n + ')';
+              } else usados.set(nombre, 1);
+              return { headsign: nombre, ida: it.ida, vuelta: it.vuelta };
+            });
+          }
+
+          const MINIMO_PUNTOS = 20;
+          function limpiarVariante(v) {
+            const ida = v.ida && v.ida.length >= MINIMO_PUNTOS ? v.ida : null;
+            const vuelta = v.vuelta && v.vuelta.length >= MINIMO_PUNTOS ? v.vuelta : null;
+            if (!ida && !vuelta) return null;
+            return { ida, vuelta };
+          }
+
+          // ------------------------------------------------------------
+          // RECORRIDOS DE FIN DE SEMANA Y DE ENTRE SEMANA (05/11/2026)
+          // En estas lineas TMB manda un recorrido los fines de semana y otro
+          // entre semana, y cada dia solo envia el suyo. Se guarda la ultima
+          // version de cada tipo para enseñar la otra en una pestaña y poder
+          // consultarla. No se dibuja nada: el trazado es siempre el ultimo
+          // que mando TMB. Un festivo cuenta como fin de semana para enseñar
+          // pestañas, pero no se guarda (podria no ser igual).
+          // ------------------------------------------------------------
+          // H12 y V11 no entran: sus cambios de octubre-noviembre no eran de fin de semana.
+          const LINEAS_FINDE = ['D20', 'V5', '67', '68', '94', '95'];
+          const RUTA_GUARDADOS = 'assets/gtfs/recorridos_guardados.json';
+          // Recorrido habitual y anteriores (decidido por Alberto 06/11/2026), en
+          // las lineas que no cambian cada finde. Todo el trazado es de TMB:
+          // - El habitual no desaparece mientras TMB mande otro: una obra puede
+          //   durar meses y al abrir la calle hay que tenerlo a mano. Si el otro
+          //   lleva DIAS_NUEVO_HABITUAL seguidos, pasa a ser el nuevo habitual.
+          // - Los demas que TMB deje de mandar se quedan DIAS_ANTERIORES dias.
+          const DIAS_ANTERIORES = 5;
+          const DIAS_NUEVO_HABITUAL = 180;
+
+          function metrosFuera(A, B) {
+            let n = 0;
+            A.forEach(pol => {
+              for (let i = 1; i < pol.length; i++) {
+                const pasos = Math.max(1, Math.ceil(Math.hypot(pol[i][0] - pol[i - 1][0], pol[i][1] - pol[i - 1][1]) / 40));
+                for (let k = 0; k < pasos; k++) {
+                  const q = [pol[i - 1][0] + (pol[i][0] - pol[i - 1][0]) * k / pasos, pol[i - 1][1] + (pol[i][1] - pol[i - 1][1]) * k / pasos];
+                  const cerca = B.some(b => { for (let j = 1; j < b.length; j++) if (distSeg(q, b[j - 1], b[j]).dist < 40) return true; return false; });
+                  if (!cerca) n++;
+                }
+              }
+            });
+            return n * 40;
+          }
+
+          (async () => {
+            const api = await construirDesdeAPI();
+            let guardados = {};
+            try { guardados = JSON.parse(fs.readFileSync(RUTA_GUARDADOS, 'utf8')); } catch (e) { console.log('Sin recorridos guardados todavia'); }
+            let festivos = [];
+            try {
+              const rf = await fetch('https://raw.githubusercontent.com/tivoglio33-cloud/idriverbcn-gtfs-data/main/reforcos.json');
+              festivos = (await rf.json()).festivos || [];
+            } catch (e) { console.log('AVISO: no se pudo leer la lista de festivos: ' + e.message); }
+            const hoyISO = HOY_STR.slice(0, 4) + '-' + HOY_STR.slice(4, 6) + '-' + HOY_STR.slice(6, 8);
+            const esFestivo = festivos.includes(hoyISO);
+            const hoyFinde = diaHoyBarcelona() >= 5 || esFestivo;
+            console.log('tipo de dia para recorridos guardados: ' + (hoyFinde ? 'fin de semana' : 'entre semana') + (esFestivo ? ' (festivo)' : ''));
+            const result = {};
+            let conApi = 0, soloGtfs = 0, extras = 0, descartadas = 0, descartadasFinde = 0;
+
+            const nombres = new Set([...Object.keys(gtfs), ...Object.keys(api)]);
+            nombres.forEach(nom => {
+              const principal = api[nom];
+              const viejas = (gtfs[nom] && gtfs[nom].variantes) || [];
+
+              if (!principal) {
+                const utiles = [];
+                viejas.forEach(v => {
+                  // Se publican aunque hoy no circulen (decidido por Alberto 06/11/2026)
+                  // Solo las que llevan etiqueta de cuando circulan (feiners...), para
+                // que se entienda; las demas siguen fuera los dias que no circulan.
+                if (!v.activaHoy && !(v.cal || '').trim()) {
+                  descartadasFinde++;
+                  console.log('variante inactiva hoy sin etiqueta en ' + nom + ': "' + (v.headsign || '') + '"');
+                  return;
+                }
+                if (!v.activaHoy) console.log('variante que hoy no circula, se publica igual en ' + nom + ': "' + (v.headsign || '') + '" cal="' + (v.cal || '') + '"');
+                  const limpia = limpiarVariante(v);
+                  if (!limpia) { descartadas++; return; }
+                  utiles.push({ base: v.headsign || '', cal: v.cal || '', terminal: v.terminal || '', ida: limpia.ida, vuelta: limpia.vuelta });
+                });
+                if (utiles.length) {
+                  result[nom] = { variantes: componerNombres(utiles) };
+                  soloGtfs++;
+                }
+                return;
+              }
+
+              conApi++;
+              const variantes = [{ base: principal.headsign, cal: '', terminal: principal.terminal || '', ida: principal.ida, vuelta: principal.vuelta }];
+              const puntosPrincipal = poliXY(principal);
+
+              viejas.forEach(v => {
+                // Se publican aunque hoy no circulen, para poder consultarlas
+                // cualquier dia (decidido por Alberto 06/11/2026, caso H6). La
+                // etiqueta (feiners), (cap de setmana)... dice cuando circulan.
+                // Solo las que llevan etiqueta de cuando circulan (feiners...), para
+                // que se entienda; las demas siguen fuera los dias que no circulan.
+                if (!v.activaHoy && !(v.cal || '').trim()) {
+                  descartadasFinde++;
+                  console.log('variante inactiva hoy sin etiqueta en ' + nom + ': "' + (v.headsign || '') + '"');
+                  return;
+                }
+                if (!v.activaHoy) console.log('variante que hoy no circula, se publica igual en ' + nom + ': "' + (v.headsign || '') + '" cal="' + (v.cal || '') + '"');
+                const limpia = limpiarVariante(v);
+                if (!limpia) { descartadas++; return; }
+                const pv = poliXY(limpia);
+                if (!pv.length) { descartadas++; return; }
+                const c1 = cobertura(pv, puntosPrincipal);
+                const c2 = cobertura(puntosPrincipal, pv);
+                const largoV = longitudTotal(pv);
+                const largoP = longitudTotal(puntosPrincipal);
+                const ratioLargo = largoP > 0 ? largoV / largoP : 1;
+                // +-5%: los duplicados reales del GTFS salen ~100% (D20 100.1%,
+                // H6 100.1%); una corta/larga real (H6 90.6%) queda fuera con
+                // margen de sobra. Antes era +-10% y se tragaba la H6.
+                const mismaLongitud = ratioLargo > 0.95 && ratioLargo < 1.0526;
+                if (c1 > 0.85 && c2 > 0.85 && mismaLongitud) return; // es el mismo recorrido, ya lo da la API
+                if (c1 > 0.85 && c2 > 0.85 && !mismaLongitud) {
+                  console.log('variante corta/larga detectada en ' + nom + ': solapa ' + (c1*100).toFixed(0) + '%/' + (c2*100).toFixed(0) + '% con la principal pero mide el ' + (ratioLargo*100).toFixed(0) + '% de su longitud, se conserva');
+                }
+                variantes.push({ base: v.headsign || '', cal: v.cal || '', terminal: v.terminal || '', ida: limpia.ida, vuelta: limpia.vuelta });
+                extras++;
+              });
+
+              (principal.adicionales || []).forEach((t, i) => {
+                const limpia = limpiarVariante(t);
+                if (!limpia) { descartadas++; return; }
+                console.log('tramo adicional de la API en ' + nom + ': ' + (limpia.ida ? limpia.ida.length : 0) + '/' + (limpia.vuelta ? limpia.vuelta.length : 0) + ' puntos');
+                variantes.push({ base: NOMBRES_TRAMOS_API[nom] || ('Tram ' + (i + 2)), cal: '', terminal: '', ida: limpia.ida, vuelta: limpia.vuelta });
+              });
+
+              // Dos pestañas que dibujan lo mismo en el mapa no aportan nada (183, 06/11/2026).
+              for (let i = variantes.length - 1; i > 0; i--) {
+                const pI = poliXY(variantes[i]);
+                const repetida = variantes.slice(0, i).some(w => {
+                  const pW = poliXY(w);
+                  return metrosFuera(pI, pW) < 150 && metrosFuera(pW, pI) < 150;
+                });
+                if (repetida) {
+                  console.log('pestaña repetida quitada en ' + nom + ': ' + variantes[i].base);
+                  variantes.splice(i, 1);
+                }
+              }
+
+              if (!LINEAS_FINDE.includes(nom) && principal.ida && principal.vuelta) {
+                const hist = guardados.__historial = guardados.__historial || {};
+                const h = hist[nom] = hist[nom] || { anteriores: [] };
+                const hoyDia = HOY_STR.slice(0, 4) + '-' + HOY_STR.slice(4, 6) + '-' + HOY_STR.slice(6, 8);
+                const pHoy = poliXY(principal);
+                const distinto = (a, b) => Math.max(metrosFuera(a, b), metrosFuera(b, a)) >= 150;
+                if (!h.normal) h.normal = { ida: principal.ida, vuelta: principal.vuelta };
+                let esHabitual = !distinto(poliXY(h.normal), pHoy);
+                if (esHabitual) {
+                  h.desdeDistinto = null;
+                } else {
+                  if (!h.desdeDistinto) h.desdeDistinto = hoyDia;
+                  const dias = (Date.parse(hoyDia) - Date.parse(h.desdeDistinto)) / 86400000;
+                  if (dias >= DIAS_NUEVO_HABITUAL) {
+                    console.log('nuevo recorrido habitual en ' + nom + ': lleva ' + dias + ' dias');
+                    h.normal = { ida: principal.ida, vuelta: principal.vuelta };
+                    h.desdeDistinto = null;
+                    esHabitual = true;
+                  }
+                }
+                const pNormal = poliXY(h.normal);
+                let anteriores = (h.anteriores || []).filter(a => distinto(poliXY(a), pHoy) && distinto(poliXY(a), pNormal));
+                if (h.actual && distinto(poliXY(h.actual), pHoy) && distinto(poliXY(h.actual), pNormal)) {
+                  const pAct = poliXY(h.actual);
+                  anteriores = anteriores.filter(a => distinto(poliXY(a), pAct));
+                  anteriores.push({ ultimo: h.actual.fecha, ida: h.actual.ida, vuelta: h.actual.vuelta });
+                }
+                const limite = new Date(Date.parse(hoyDia) - DIAS_ANTERIORES * 86400000).toISOString().slice(0, 10);
+                anteriores = anteriores.filter(a => a.ultimo >= limite).sort((a, b) => (b.ultimo > a.ultimo ? 1 : -1));
+                h.anteriores = anteriores;
+                h.actual = { fecha: hoyDia, ida: principal.ida, vuelta: principal.vuelta };
+                // Empieza despues de los que ya llevan este nombre (p. ej. una variante del GTFS).
+                let n = 1 + variantes.filter(v => v.base === principal.headsign).length;
+                const pestana = (t, texto) => {
+                  variantes.push({ base: principal.headsign + ' (' + n + ')', cal: '', terminal: '', ida: t.ida, vuelta: t.vuelta });
+                  console.log('pestaña ' + nom + ' (' + n + '): ' + texto);
+                  n++;
+                };
+                if (!esHabitual) pestana(h.normal, 'habitual, distinto desde ' + h.desdeDistinto);
+                anteriores.forEach(a => pestana(a, 'anterior, ultimo dia ' + a.ultimo));
+              }
+
+              if (LINEAS_FINDE.includes(nom)) {
+                const otro = guardados[nom] && guardados[nom][hoyFinde ? 'feiners' : 'finde'];
+                if (otro && (otro.ida || otro.vuelta)) {
+                  const pOtro = poliXY(otro);
+                  const distintos = Math.max(metrosFuera(pOtro, puntosPrincipal), metrosFuera(puntosPrincipal, pOtro));
+                  console.log('recorrido guardado de ' + nom + ' (' + (otro.fecha || '') + '): ' + distintos + ' m distintos del de hoy');
+                  if (distintos >= 150) {
+                    variantes.push({ base: principal.headsign + (hoyFinde ? ' (feiners)' : ' (cap de setmana)'), cal: '', terminal: '', ida: otro.ida, vuelta: otro.vuelta });
+                  }
+                }
+                if (!esFestivo && principal.ida && principal.vuelta) {
+                  guardados[nom] = guardados[nom] || {};
+                  guardados[nom][hoyFinde ? 'finde' : 'feiners'] = { fecha: hoyISO, ida: principal.ida, vuelta: principal.vuelta };
+                }
+              }
+
+              result[nom] = { variantes: componerNombres(variantes) };
+            });
+
+            // ============================================================
+            // COMPROBACION DE SEGURIDAD ANTES DE PUBLICAR
+            //
+            // Por que existe: si TMB esta caida cuando entra el cron, traer()
+            // reintenta 3 veces y devuelve null. El script NO se paraba: seguia,
+            // la API quedaba vacia y TODAS las lineas caian a "solo GTFS", o sea
+            // un archivo sin Bus Turistic y sin los desvios al dia. Y como el
+            // archivo resultante es distinto al anterior, los dos git push lo
+            // publicaban igual y la app se lo bajaba en el siguiente arranque.
+            // Los conductores se encontraban recorridos viejos sin que nadie se
+            // entere.
+            //
+            // Que hace ahora: si los numeros no cuadran, el proceso termina con
+            // error ANTES de escribir el archivo. El workflow sale en rojo (te
+            // llega el aviso de GitHub), no se publica nada, y la app se queda
+            // con el archivo de la noche anterior, que es correcto. Mejor un dia
+            // desactualizado que un dia con datos degradados.
+            //
+            // Los numeros normales (medidos 19-20/09/2026): 115 lineas de la
+            // API, de las cuales 4 sin paradas + 1 de un solo sentido = 5 por
+            // trazado crudo.
+            // ============================================================
+            const MINIMO_LINEAS_API = 100;
+            const MAXIMO_TRAZADO_CRUDO = 8;
+
+            const problemas = [];
+            if (!statsAPI.listadoOK) {
+              problemas.push('la API no devolvio el listado de lineas (TMB caida o credenciales mal)');
+            }
+            if (conApi < MINIMO_LINEAS_API) {
+              problemas.push('solo ' + conApi + ' lineas con trazado de la API, lo normal son ~115 (minimo exigido: ' + MINIMO_LINEAS_API + ')');
+            }
+            const crudas = statsAPI.sinParadas + statsAPI.unSentido;
+            if (crudas > MAXIMO_TRAZADO_CRUDO) {
+              problemas.push(crudas + ' lineas por trazado crudo, lo normal son 5 (maximo admitido: ' + MAXIMO_TRAZADO_CRUDO + '). Probable fallo de /parades: esas lineas pierden la separacion ida/vuelta');
+            }
+
+            if (problemas.length) {
+              console.error('');
+              console.error('=== NO SE PUBLICA: los datos de la API no son fiables ===');
+              problemas.forEach(p => console.error('- ' + p));
+              console.error('');
+              console.error('El archivo NO se ha escrito. La app seguira usando el de la ejecucion anterior.');
+              console.error('Si TMB estaba caida un momento, la siguiente ejecucion programada lo arreglara sola.');
+              process.exit(1);
+            }
+
+            fs.writeFileSync('assets/gtfs/routes_shapes.gtfsdata', JSON.stringify(result));
+            fs.writeFileSync(RUTA_GUARDADOS, JSON.stringify(guardados));
+            escribirDatosWeb();
+            console.log('');
+            console.log('=== RESUMEN ===');
+            console.log('lineas totales: ' + Object.keys(result).length);
+            console.log('con trazado de la API (al dia): ' + conApi);
+            console.log('solo con GTFS (la API no las resuelve): ' + soloGtfs);
+            console.log('variantes extra conservadas del GTFS: ' + extras);
+            console.log('variantes descartadas por no tener trazado real: ' + descartadas);
+            console.log('variantes ocultadas por no estar activas hoy: ' + descartadasFinde);
+            console.log('tamano: ' + (fs.statSync('assets/gtfs/routes_shapes.gtfsdata').size/1048576).toFixed(2) + ' MB');
+            console.log('');
+            // Lineas que NO tienen paradas en la API y van con trazado crudo:
+            // son las mas fragiles, conviene verlas de un vistazo cada noche.
+            // (Antes aqui habia una lista 90/100/101/102/103 puesta a ojo: la
+            // 102 es Cementiri de Collserola, no Bus Turistic, y la 103 no la
+            // devuelve la API ni parece existir.)
+            console.log('=== LINEAS SIN PARADAS EN LA API (trazado crudo) ===');
+            ['90','100','101'].forEach(c => {
+              const d = result[c];
+              if (!d) { console.log(c + ': NO esta en el archivo final'); return; }
+              console.log(c + ': ' + d.variantes.map(v => v.headsign + ' [' + (v.ida ? v.ida.length : 0) + '/' + (v.vuelta ? v.vuelta.length : 0) + ']').join('  |  '));
+            });
+            console.log('');
+            console.log('=== LINEAS CON VARIAS VARIANTES ===');
+            Object.entries(result).forEach(([nom, d]) => {
+              if (d.variantes.length < 2) return;
+              console.log(nom + ': ' + d.variantes.map(v => v.headsign + ' [' + (v.ida ? v.ida.length : 0) + '/' + (v.vuelta ? v.vuelta.length : 0) + ']').join('  |  '));
+            });
+          })();
+          JSEOF
+          node procesar.js
+
+      - name: Publicar en este mismo repo
+        run: |
+          cp assets/gtfs/routes_shapes.gtfsdata routes_shapes.gtfsdata
+          if [ -f datos_web/lineas.json ]; then
+            mkdir -p web
+            cp -r datos_web/. web/
+          fi
+          mkdir -p estado
+          if [ -f assets/gtfs/recorridos_guardados.json ]; then
+            cp assets/gtfs/recorridos_guardados.json estado/recorridos_guardados.json
+          fi
+          rm -rf gtfs.zip gtfs_data procesar.js datos_web amb.zip amb_gtfs amb_previo.json assets
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add routes_shapes.gtfsdata estado
+          if [ -d web ]; then git add web; fi
+          if git diff --staged --quiet; then
+            echo "Sin cambios en los recorridos"
+          else
+            git commit -m "Actualización trazados $(date +'%Y-%m-%d %H:%M')"
+            # Por si otro trabajo (p. ej. "ultimaVersion") ha subido algo mientras tanto
+            git pull --rebase --autostash || true
+            git push
+            echo "Recorridos publicados"
+          fi
