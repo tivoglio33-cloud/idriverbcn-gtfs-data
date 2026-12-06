@@ -1,0 +1,63 @@
+{
+ "apps": [
+  {
+   "id": "com.tivoglio.busbcn",
+   "nombre": "iDriverBCN",
+   "mia": true
+  },
+  {
+   "id": "com.jmr.recorridolineas",
+   "nombre": "DriverBusBcn (JMR)"
+  },
+  {
+   "id": "com.tmbnav.app",
+   "nombre": "TMB Nav"
+  },
+  {
+   "id": "com.busnav.busnav_pro",
+   "nombre": "BusNav Pro"
+  },
+  {
+   "id": "com.mtorregrosadev.alvolant",
+   "nombre": "AlVolant"
+  }
+ ],
+ "historial": [
+  {
+   "fecha": "2026-12-06",
+   "apps": {
+    "com.tivoglio.busbcn": {
+     "publicada": true,
+     "appleId": 6840270439,
+     "nota": 5,
+     "valoraciones": 1,
+     "version": "1.0.28",
+     "actualizada": "5 dic 2026",
+     "salida": "1 dic 2026",
+     "precio": "Gratis",
+     "compras": false
+    },
+    "com.jmr.recorridolineas": {
+     "publicada": false
+    },
+    "com.tmbnav.app": {
+     "publicada": false
+    },
+    "com.busnav.busnav_pro": {
+     "publicada": true,
+     "appleId": 6761625397,
+     "nota": 4.2,
+     "valoraciones": 5,
+     "version": "1.2.20",
+     "actualizada": "30 nov 2026",
+     "salida": "17 may 2026",
+     "precio": "Gratis",
+     "compras": true
+    },
+    "com.mtorregrosadev.alvolant": {
+     "publicada": false
+    }
+   }
+  }
+ ]
+}
