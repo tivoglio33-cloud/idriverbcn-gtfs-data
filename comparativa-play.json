@@ -33,7 +33,8 @@
      "resenas": 5,
      "actualizada": "22 nov 2026",
      "anuncios": false,
-     "compras": false
+     "compras": false,
+     "lanzamiento": "3 nov 2026"
     },
     "com.jmr.recorridolineas": {
      "descargas": 3982,
@@ -42,7 +43,8 @@
      "resenas": 183,
      "actualizada": "16 abr 2026",
      "anuncios": true,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "21 abr 2022"
     },
     "com.tmbnav.app": {
      "descargas": 366,
@@ -51,7 +53,8 @@
      "resenas": null,
      "actualizada": "3 sept 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "29 abr 2026"
     },
     "com.busnav.busnav_pro": {
      "descargas": 100,
@@ -60,7 +63,8 @@
      "resenas": null,
      "actualizada": "23 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "11 jun 2026"
     },
     "com.mtorregrosadev.alvolant": {
      "descargas": 89,
@@ -69,7 +73,8 @@
      "resenas": null,
      "actualizada": "12 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "17 sept 2026"
     }
    }
   },
@@ -83,7 +88,8 @@
      "resenas": 6,
      "actualizada": "28 nov 2026",
      "anuncios": false,
-     "compras": false
+     "compras": false,
+     "lanzamiento": "3 nov 2026"
     },
     "com.jmr.recorridolineas": {
      "descargas": 3990,
@@ -92,7 +98,8 @@
      "resenas": 183,
      "actualizada": "16 abr 2026",
      "anuncios": true,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "21 abr 2022"
     },
     "com.tmbnav.app": {
      "descargas": 405,
@@ -101,7 +108,8 @@
      "resenas": null,
      "actualizada": "3 sept 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "29 abr 2026"
     },
     "com.busnav.busnav_pro": {
      "descargas": 103,
@@ -110,7 +118,8 @@
      "resenas": null,
      "actualizada": "29 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "11 jun 2026"
     },
     "com.mtorregrosadev.alvolant": {
      "descargas": 90,
@@ -119,7 +128,8 @@
      "resenas": null,
      "actualizada": "12 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "17 sept 2026"
     }
    }
   },
@@ -133,7 +143,8 @@
      "resenas": 10,
      "actualizada": "5 dic 2026",
      "anuncios": false,
-     "compras": false
+     "compras": false,
+     "lanzamiento": "3 nov 2026"
     },
     "com.jmr.recorridolineas": {
      "descargas": 4008,
@@ -142,7 +153,8 @@
      "resenas": 183,
      "actualizada": "16 abr 2026",
      "anuncios": true,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "21 abr 2022"
     },
     "com.tmbnav.app": {
      "descargas": 431,
@@ -151,7 +163,8 @@
      "resenas": null,
      "actualizada": "3 sept 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "29 abr 2026"
     },
     "com.busnav.busnav_pro": {
      "descargas": 104,
@@ -160,7 +173,8 @@
      "resenas": null,
      "actualizada": "29 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "11 jun 2026"
     },
     "com.mtorregrosadev.alvolant": {
      "descargas": 90,
@@ -169,7 +183,8 @@
      "resenas": null,
      "actualizada": "12 nov 2026",
      "anuncios": false,
-     "compras": true
+     "compras": true,
+     "lanzamiento": "17 sept 2026"
     }
    }
   }
