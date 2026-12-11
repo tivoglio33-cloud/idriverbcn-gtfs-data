@@ -297,6 +297,61 @@
      "compras": true
     }
    }
+  },
+  {
+   "fecha": "2026-12-11",
+   "apps": {
+    "com.tivoglio.busbcn": {
+     "descargas": 477,
+     "tramo": "100+",
+     "nota": 5,
+     "resenas": 12,
+     "actualizada": "5 dic 2026",
+     "lanzamiento": "3 nov 2026",
+     "anuncios": false,
+     "compras": false
+    },
+    "com.jmr.recorridolineas": {
+     "descargas": 4014,
+     "tramo": "1 mil+",
+     "nota": 5,
+     "resenas": 183,
+     "actualizada": "16 abr 2026",
+     "lanzamiento": "21 abr 2022",
+     "anuncios": true,
+     "compras": true
+    },
+    "com.tmbnav.app": {
+     "descargas": 444,
+     "tramo": "100+",
+     "nota": null,
+     "resenas": null,
+     "actualizada": "3 sept 2026",
+     "lanzamiento": "29 abr 2026",
+     "anuncios": false,
+     "compras": true
+    },
+    "com.busnav.busnav_pro": {
+     "descargas": 104,
+     "tramo": "100+",
+     "nota": null,
+     "resenas": null,
+     "actualizada": "29 nov 2026",
+     "lanzamiento": "11 jun 2026",
+     "anuncios": false,
+     "compras": true
+    },
+    "com.mtorregrosadev.alvolant": {
+     "descargas": 90,
+     "tramo": "50+",
+     "nota": null,
+     "resenas": null,
+     "actualizada": "12 nov 2026",
+     "lanzamiento": "17 sept 2026",
+     "anuncios": false,
+     "compras": true
+    }
+   }
   }
  ]
 }
