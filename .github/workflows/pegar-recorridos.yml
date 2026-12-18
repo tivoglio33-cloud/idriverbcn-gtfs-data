@@ -1,0 +1,233 @@
+# ------------------------------------------------------------------
+# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026)
+#
+# Problema (Alberto y Dani, 18/12/2026): los trazados de TMB tienen pocos
+# puntos (en la 46, tramos rectos de 300 m a 1 km). En curvas, rotondas y
+# ramales la línea va recta de punto a punto y "corta" por parques, aceras
+# o el ramal de al lado (H8 en Sant Andreu, V5 en Pearson, 46 al aeropuerto).
+#
+# Qué hace esta prueba:
+#   1. Prepara las calles de Cataluña (OpenStreetMap, Geofabrik) con OSRM,
+#      un programa de rutas libre y gratuito, con un perfil de COCHE al que
+#      se le deja pasar por carriles y calles SOLO BUS (psv / bus / busway).
+#      Se guarda en la caché de GitHub y se rehace una vez al mes.
+#   2. Coge las líneas pedidas de routes_shapes.gtfsdata (lo mismo que
+#      descarga la app) y "pega" cada ida y vuelta a la red de calles:
+#      OSRM busca el camino por carretera que pasa por los puntos de TMB.
+#   3. Comprueba cada resultado. Si se aparta de TMB más de la cuenta, se
+#      marca como NO VÁLIDO y se queda el de TMB (seguridad).
+#   4. Deja el resultado en prueba/pegados.json (TMB y pegado, uno al lado
+#      del otro) para verlo con herramientas/comparar-recorridos.html.
+#
+# NO toca routes_shapes.gtfsdata: la app no cambia nada hasta que Alberto
+# dé por bueno el resultado.
+#
+# Se lanza a mano: Actions → "Pegar recorridos a las calles (prueba)" →
+# Run workflow (se pueden cambiar las líneas).
+# ------------------------------------------------------------------
+name: Pegar recorridos a las calles (prueba)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineas:
+        description: 'Líneas a probar, separadas por comas'
+        default: '46,H8,V5'
+
+concurrency:
+  group: pegar-recorridos
+  cancel-in-progress: false
+
+env:
+  OSRM_IMG: ghcr.io/project-osrm/osrm-backend:v5.27.1
+
+jobs:
+  pegar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Mes actual (las calles se rehacen una vez al mes)
+        id: mes
+        run: echo "mes=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Calles guardadas en la caché
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: osrm
+          key: osrm-cataluna-bus-v1-${{ steps.mes.outputs.mes }}
+
+      - name: Preparar las calles para bus (OSRM)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p osrm
+          cd osrm
+          echo "Descargando calles de Cataluña (OpenStreetMap, Geofabrik)..."
+          curl -fSL --retry 3 -o cataluna.osm.pbf https://download.geofabrik.de/europe/spain/cataluna-latest.osm.pbf
+          ls -lh cataluna.osm.pbf
+          # Perfiles de OSRM (car.lua + carpeta lib) copiados aquí para editarlos
+          docker run --rm -v "$PWD:/data" "$OSRM_IMG" cp -r /opt/. /data/perfiles/
+          sudo chown -R "$(id -u):$(id -g)" perfiles
+          cp perfiles/car.lua perfiles/bus.lua
+          # 1) Que "psv" (transporte público) no esté prohibido
+          sed -i "/access_tag_blacklist = Set {/,/}/{/'psv',/d}" perfiles/bus.lua
+          # 2) Mirar primero las etiquetas bus/psv (bus=yes manda sobre access=no)
+          sed -i "s/access_tags_hierarchy = Sequence {/access_tags_hierarchy = Sequence {\n      'bus',\n      'psv',/" perfiles/bus.lua
+          # 3) Aceptar access=bus / access=psv como permitido
+          sed -i "s/access_tag_whitelist = Set {/access_tag_whitelist = Set {\n      'bus',\n      'psv',/" perfiles/bus.lua
+          # 4) Calles solo bus (highway=busway) con velocidad de calle normal
+          sed -i -E "s/^(\s*)residential(\s*)= *25,/&\n\1busway\2= 25,/" perfiles/bus.lua
+          echo "---- cambios en el perfil (bus.lua frente a car.lua) ----"
+          diff perfiles/car.lua perfiles/bus.lua || true
+          echo "--------------------------------------------------------"
+          docker run --rm -v "$PWD:/data" "$OSRM_IMG" osrm-extract -p /data/perfiles/bus.lua /data/cataluna.osm.pbf
+          docker run --rm -v "$PWD:/data" "$OSRM_IMG" osrm-partition /data/cataluna.osrm
+          docker run --rm -v "$PWD:/data" "$OSRM_IMG" osrm-customize /data/cataluna.osrm
+          rm -f cataluna.osm.pbf
+          du -sh .
+
+      - name: Arrancar OSRM
+        run: |
+          docker run -d --name osrm -p 5000:5000 -v "$PWD/osrm:/data" "$OSRM_IMG" \
+            osrm-routed --algorithm mld --max-matching-size 5000 /data/cataluna.osrm
+          for i in $(seq 1 60); do
+            if curl -s "http://localhost:5000/nearest/v1/driving/2.17,41.39" | grep -q '"code":"Ok"'; then
+              echo "OSRM listo"; exit 0
+            fi
+            sleep 2
+          done
+          echo "OSRM no arranca"; docker logs osrm; exit 1
+
+      - name: Pegar las líneas
+        env:
+          LINEAS: ${{ github.event.inputs.lineas }}
+        run: |
+          cat > pegar.js <<'JSEOF'
+          const fs = require('fs');
+          const R = 6371000;
+          const LINEAS = (process.env.LINEAS || '46,H8,V5').split(',').map(s => s.trim()).filter(Boolean);
+
+          // Límites de seguridad (metros). Si algo los pasa, se queda el de TMB.
+          const MAX_PUNTO_TMB = 35;      // cada punto de TMB tiene que quedar así de cerca del pegado
+          const MAX_PEGADO_FUERA = 300;  // el pegado no puede alejarse más de esto del de TMB
+          const LONG_MIN = 0.95, LONG_MAX = 1.5; // largo pegado / largo TMB
+
+          const rad = (g) => g * Math.PI / 180;
+          function dist(a, b) { // [lat, lon]
+            const x = rad(b[1] - a[1]) * Math.cos(rad((a[0] + b[0]) / 2)), y = rad(b[0] - a[0]);
+            return Math.hypot(x, y) * R;
+          }
+          function distPuntoSegmento(p, a, b) {
+            const k = Math.cos(rad(p[0]));
+            const ax = (a[1] - p[1]) * k, ay = a[0] - p[0], bx = (b[1] - p[1]) * k, by = b[0] - p[0];
+            const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+            let t = L ? -(ax * dx + ay * dy) / L : 0;
+            t = Math.max(0, Math.min(1, t));
+            return Math.hypot(ax + t * dx, ay + t * dy) * rad(1) * R;
+          }
+          function distALinea(p, L) {
+            let m = Infinity;
+            for (let i = 1; i < L.length; i++) { const d = distPuntoSegmento(p, L[i - 1], L[i]); if (d < m) m = d; }
+            return m;
+          }
+          const longitud = (L) => { let s = 0; for (let i = 1; i < L.length; i++) s += dist(L[i - 1], L[i]); return s; };
+          function limpiar(L) { // quita puntos repetidos (a menos de 2 m)
+            const out = [];
+            for (const p of L || []) {
+              if (!Array.isArray(p) || !isFinite(p[0]) || !isFinite(p[1])) continue;
+              if (!out.length || dist(out[out.length - 1], p) > 2) out.push(p);
+            }
+            return out;
+          }
+          function polyline(L) { // [lat, lon] → polyline de Google (precisión 5)
+            let s = '', pl = 0, pn = 0;
+            const enc = (v) => { v = v < 0 ? ~(v << 1) : (v << 1); let r = ''; while (v >= 0x20) { r += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; } return r + String.fromCharCode(v + 63); };
+            for (const [la, lo] of L) {
+              const a = Math.round(la * 1e5), o = Math.round(lo * 1e5);
+              s += enc(a - pl) + enc(o - pn); pl = a; pn = o;
+            }
+            return s;
+          }
+          async function pegarTramo(L, radio) {
+            const url = 'http://localhost:5000/match/v1/driving/polyline(' + encodeURIComponent(polyline(L)) + ')'
+              + '?overview=full&geometries=geojson&gaps=ignore&tidy=true&radiuses=' + L.map(() => radio).join(';');
+            const r = await fetch(url);
+            const j = await r.json();
+            if (j.code !== 'Ok') return { error: j.code + (j.message ? ': ' + j.message : '') };
+            let pegado = [];
+            for (const m of j.matchings) {
+              const pts = m.geometry.coordinates.map(([lo, la]) => [Math.round(la * 1e6) / 1e6, Math.round(lo * 1e6) / 1e6]);
+              pegado = pegado.concat(pegado.length && dist(pegado[pegado.length - 1], pts[0]) < 1 ? pts.slice(1) : pts);
+            }
+            return { pegado, trozos: j.matchings.length, confianza: j.matchings.map(m => +m.confidence.toFixed(2)) };
+          }
+          function revisar(tmb, pegado) {
+            const lejosTmb = Math.max(...tmb.map(p => distALinea(p, pegado)));
+            let fuera = 0;
+            for (let i = 0; i < pegado.length; i += 3) fuera = Math.max(fuera, distALinea(pegado[i], tmb));
+            const ratio = longitud(pegado) / longitud(tmb);
+            const motivos = [];
+            if (lejosTmb > MAX_PUNTO_TMB) motivos.push('un punto de TMB queda a ' + lejosTmb.toFixed(0) + ' m');
+            if (fuera > MAX_PEGADO_FUERA) motivos.push('se aparta ' + fuera.toFixed(0) + ' m de TMB');
+            if (ratio < LONG_MIN || ratio > LONG_MAX) motivos.push('largo x' + ratio.toFixed(2));
+            return { ok: motivos.length === 0, motivo: motivos.join('; '), lejosTmb: +lejosTmb.toFixed(1), fuera: +fuera.toFixed(1), ratio: +ratio.toFixed(3) };
+          }
+
+          (async () => {
+            const D = JSON.parse(fs.readFileSync('routes_shapes.gtfsdata', 'utf8'));
+            const salida = { fecha: new Date().toISOString(), lineas: {} };
+            const resumen = ['| Línea | Variante | Sentido | Puntos TMB → pegado | Resultado |', '|---|---|---|---|---|'];
+            for (const nom of LINEAS) {
+              const d = D[nom];
+              if (!d) { console.log(nom + ': no está en routes_shapes.gtfsdata'); continue; }
+              salida.lineas[nom] = [];
+              for (const v of d.variantes || []) {
+                for (const sentido of ['ida', 'vuelta']) {
+                  const tmb = limpiar(v[sentido]);
+                  if (tmb.length < 2) continue;
+                  let res = await pegarTramo(tmb, 25);
+                  if (res.error) res = await pegarTramo(tmb, 45); // segundo intento con más margen
+                  const item = { headsign: v.headsign, sentido, tmb };
+                  if (res.error) {
+                    Object.assign(item, { ok: false, motivo: 'OSRM: ' + res.error, pegado: [] });
+                  } else {
+                    Object.assign(item, { pegado: res.pegado, trozos: res.trozos, confianza: res.confianza }, revisar(tmb, res.pegado));
+                  }
+                  salida.lineas[nom].push(item);
+                  const txt = item.ok ? 'OK' : 'NO VÁLIDO (' + item.motivo + ')';
+                  console.log(nom + ' · ' + v.headsign + ' · ' + sentido + ': ' + tmb.length + ' → ' + (item.pegado || []).length + ' puntos · ' + txt);
+                  resumen.push('| ' + nom + ' | ' + v.headsign + ' | ' + sentido + ' | ' + tmb.length + ' → ' + (item.pegado || []).length + ' | ' + txt + ' |');
+                }
+              }
+            }
+            fs.mkdirSync('prueba', { recursive: true });
+            fs.writeFileSync('prueba/pegados.json', JSON.stringify(salida));
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '## Recorridos pegados (prueba)\n\n' + resumen.join('\n') + '\n');
+          })().catch(e => { console.error(e); process.exit(1); });
+          JSEOF
+          node pegar.js
+
+      - name: Guardar el resultado de la prueba
+        run: |
+          rm -f pegar.js
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add prueba/pegados.json
+          if git diff --staged --quiet; then
+            echo "Sin cambios"
+          else
+            git commit -m "Prueba de recorridos pegados $(date +'%Y-%m-%d %H:%M')"
+            git pull --rebase --autostash || true
+            git push
+          fi
