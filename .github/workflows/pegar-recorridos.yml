@@ -1,5 +1,5 @@
 # ------------------------------------------------------------------
-# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026, v2)
+# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026, v3)
 #
 # Problema (Alberto y Dani, 18/12/2026): los trazados de TMB tienen pocos
 # puntos (en la 46, tramos rectos de 300 m a 1 km). En curvas, rotondas y
@@ -258,7 +258,9 @@ jobs:
           // Quita "picos" de ida y vuelta (el pegado sale unos metros por
           // una calle y vuelve por el mismo sitio): si el recorrido vuelve a
           // pasar a menos de 6 m de un punto tras recorrer 20-150 m, se corta.
-          function quitarPicos(L) {
+          // PERO solo si TMB no pasa por ahí: las vueltas de los finales de
+          // línea (p. ej. la V5 en Pedralbes) son de verdad y se quedan.
+          function quitarPicos(L, tmb) {
             const out = [];
             let i = 0;
             while (i < L.length) {
@@ -267,6 +269,11 @@ jobs:
               for (let j = i + 1; j < L.length && acum < 150; j++) {
                 acum += dist(L[j - 1], L[j]);
                 if (acum > 20 && dist(L[i], L[j]) < 6) corte = j;
+              }
+              if (corte > 0) {
+                let lejos = 0;
+                for (let k = i + 1; k < corte; k++) lejos = Math.max(lejos, distALinea(L[k], tmb));
+                if (lejos <= 15) corte = -1; // TMB también pasa por ahí: es real
               }
               i = corte > 0 ? corte : i + 1;
             }
@@ -303,7 +310,7 @@ jobs:
                     Object.assign(item, { ok: false, motivo: 'OSRM: ' + res.error, pegado: [] });
                   } else {
                     const mx = mezclar(tmb, res.pegado);
-                    mx.linea = quitarPicos(mx.linea);
+                    mx.linea = quitarPicos(mx.linea, tmb);
                     Object.assign(item, { pegado: mx.linea, trozos: res.trozos, confianza: res.confianza,
                       tramosTmb: mx.nTramos, metrosTmb: mx.metrosTmb, pctTmb: mx.pctTmb }, revisar(tmb, mx.linea));
                   }
