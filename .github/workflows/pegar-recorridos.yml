@@ -1,5 +1,5 @@
 # ------------------------------------------------------------------
-# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026)
+# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026, v2)
 #
 # Problema (Alberto y Dani, 18/12/2026): los trazados de TMB tienen pocos
 # puntos (en la 46, tramos rectos de 300 m a 1 km). En curvas, rotondas y
@@ -14,8 +14,10 @@
 #   2. Coge las líneas pedidas de routes_shapes.gtfsdata (lo mismo que
 #      descarga la app) y "pega" cada ida y vuelta a la red de calles:
 #      OSRM busca el camino por carretera que pasa por los puntos de TMB.
-#   3. Comprueba cada resultado. Si se aparta de TMB más de la cuenta, se
-#      marca como NO VÁLIDO y se queda el de TMB (seguridad).
+#   3. Comprueba cada TRAMO: donde el pegado se aparta de TMB más de 40 m
+#      (vuelta de más, ramal equivocado) se pone ese trozo con el dibujo de
+#      TMB y el resto queda pegado a la calle (seguridad). v2: antes se
+#      descartaba la variante entera.
 #   4. Deja el resultado en prueba/pegados.json (TMB y pegado, uno al lado
 #      del otro) para verlo con herramientas/comparar-recorridos.html.
 #
@@ -65,7 +67,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: osrm
-          key: osrm-cataluna-bus-v1-${{ steps.mes.outputs.mes }}
+          key: osrm-cataluna-bus-v2-${{ steps.mes.outputs.mes }}
 
       - name: Preparar las calles para bus (OSRM)
         if: steps.cache.outputs.cache-hit != 'true'
@@ -88,6 +90,11 @@ jobs:
           sed -i "s/access_tag_whitelist = Set {/access_tag_whitelist = Set {\n      'bus',\n      'psv',/" perfiles/bus.lua
           # 4) Calles solo bus (highway=busway) con velocidad de calle normal
           sed -i -E "s/^(\s*)residential(\s*)= *25,/&\n\1busway\2= 25,/" perfiles/bus.lua
+          # 5) Giros prohibidos "excepto bus" (except=psv/bus): el bus sí puede.
+          #    (Sin esto, en la V5 de Les Corts y en la H8 de Meridiana el
+          #    recorrido daba una vuelta de más para no hacer un giro que
+          #    el bus sí hace.)
+          sed -i "s/restrictions = Sequence {/restrictions = Sequence {\n      'bus',\n      'psv',/" perfiles/bus.lua
           echo "---- cambios en el perfil (bus.lua frente a car.lua) ----"
           diff perfiles/car.lua perfiles/bus.lua || true
           echo "--------------------------------------------------------"
@@ -120,7 +127,7 @@ jobs:
 
           // Límites de seguridad (metros). Si algo los pasa, se queda el de TMB.
           const MAX_PUNTO_TMB = 35;      // cada punto de TMB tiene que quedar así de cerca del pegado
-          const MAX_PEGADO_FUERA = 300;  // el pegado no puede alejarse más de esto del de TMB
+          const MAX_PEGADO_FUERA = 60;   // la línea final no puede alejarse más de esto del de TMB
           const LONG_MIN = 0.95, LONG_MAX = 1.5; // largo pegado / largo TMB
 
           const rad = (g) => g * Math.PI / 180;
@@ -172,11 +179,104 @@ jobs:
             }
             return { pegado, trozos: j.matchings.length, confianza: j.matchings.map(m => +m.confidence.toFixed(2)) };
           }
-          function revisar(tmb, pegado) {
-            const lejosTmb = Math.max(...tmb.map(p => distALinea(p, pegado)));
+          // ---- Medir sobre el trazado de TMB ("punto kilométrico") ----
+          function prepararTmb(tmb) {
+            const m = [0];
+            for (let i = 1; i < tmb.length; i++) m.push(m[i - 1] + dist(tmb[i - 1], tmb[i]));
+            return m;
+          }
+          // Punto más cercano de TMB, buscando hacia delante desde "desde"
+          // (así, en finales con bucle, no salta a la otra punta).
+          function proyectar(p, tmb, mTmb, desde) {
+            let mejor = { d: Infinity, seg: desde, m: mTmb[Math.max(0, desde)] };
+            const ini = Math.max(1, desde - 3), fin = Math.min(tmb.length, desde + 400);
+            for (let i = ini; i < fin; i++) {
+              const a = tmb[i - 1], b = tmb[i];
+              const k = Math.cos(rad(p[0]));
+              const ax = (a[1] - p[1]) * k, ay = a[0] - p[0], bx = (b[1] - p[1]) * k, by = b[0] - p[0];
+              const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+              let t = L ? -(ax * dx + ay * dy) / L : 0;
+              t = Math.max(0, Math.min(1, t));
+              const d = Math.hypot(ax + t * dx, ay + t * dy) * rad(1) * R;
+              if (d < mejor.d) mejor = { d, seg: i, m: mTmb[i - 1] + t * (mTmb[i] - mTmb[i - 1]) };
+            }
+            return mejor;
+          }
+          function puntoEn(tmb, mTmb, m) {
+            for (let i = 1; i < tmb.length; i++) {
+              if (mTmb[i] >= m) {
+                const L = mTmb[i] - mTmb[i - 1], t = L ? (m - mTmb[i - 1]) / L : 0;
+                return [tmb[i - 1][0] + t * (tmb[i][0] - tmb[i - 1][0]), tmb[i - 1][1] + t * (tmb[i][1] - tmb[i - 1][1])];
+              }
+            }
+            return tmb[tmb.length - 1];
+          }
+          function trozoTmb(tmb, mTmb, m0, m1) {
+            const out = [puntoEn(tmb, mTmb, m0)];
+            for (let i = 0; i < tmb.length; i++) if (mTmb[i] > m0 && mTmb[i] < m1) out.push(tmb[i]);
+            out.push(puntoEn(tmb, mTmb, m1));
+            return out;
+          }
+
+          // ---- Mezclar: pegado donde va bien, TMB donde el pegado se lía ----
+          // Un tramo pegado se descarta (y va el de TMB) si:
+          //  - se aparta más de MAX_DESVIO m del trazado de TMB (vuelta de más,
+          //    ramal equivocado...), o
+          //  - pasa junto a un punto de TMB que quedaría a más de
+          //    MAX_PUNTO_TMB m de la línea pegada (el pegado se fue por otro sitio).
+          const MAX_DESVIO = 40;
+          function mezclar(tmb, pegado) {
+            const mTmb = prepararTmb(tmb), total = mTmb[mTmb.length - 1];
+            // tramos de TMB que el pegado no cubre
+            const malos = [];
+            for (let i = 0; i < tmb.length; i++) {
+              if (distALinea(tmb[i], pegado) > MAX_PUNTO_TMB) {
+                malos.push([mTmb[Math.max(0, i - 1)], mTmb[Math.min(tmb.length - 1, i + 1)]]);
+              }
+            }
+            const enMalo = (m) => malos.some(([a, b]) => m >= a && m <= b);
+            let seg = 1;
+            const info = pegado.map((p) => { const r = proyectar(p, tmb, mTmb, seg); seg = r.seg; return r; });
+            const bueno = info.map((r) => r.d <= MAX_DESVIO && !enMalo(r.m));
+            const out = [];
+            let mTramosTmb = 0, nTramos = 0, i = 0;
+            while (i < pegado.length) {
+              if (bueno[i]) { out.push(pegado[i]); i++; continue; }
+              let j = i;
+              while (j < pegado.length && !bueno[j]) j++;
+              const m0 = i > 0 ? info[i - 1].m : 0;
+              const m1 = j < pegado.length ? info[j].m : total;
+              if (m1 > m0) {
+                const tr = trozoTmb(tmb, mTmb, m0, m1);
+                out.push(...(i > 0 ? tr.slice(1) : tr));
+                mTramosTmb += m1 - m0; nTramos++;
+              }
+              i = j;
+            }
+            return { linea: out, nTramos, metrosTmb: Math.round(mTramosTmb), pctTmb: +(100 * mTramosTmb / total).toFixed(1) };
+          }
+          // Quita "picos" de ida y vuelta (el pegado sale unos metros por
+          // una calle y vuelve por el mismo sitio): si el recorrido vuelve a
+          // pasar a menos de 6 m de un punto tras recorrer 20-150 m, se corta.
+          function quitarPicos(L) {
+            const out = [];
+            let i = 0;
+            while (i < L.length) {
+              out.push(L[i]);
+              let corte = -1, acum = 0;
+              for (let j = i + 1; j < L.length && acum < 150; j++) {
+                acum += dist(L[j - 1], L[j]);
+                if (acum > 20 && dist(L[i], L[j]) < 6) corte = j;
+              }
+              i = corte > 0 ? corte : i + 1;
+            }
+            return out;
+          }
+          function revisar(tmb, final) {
+            const lejosTmb = Math.max(...tmb.map(p => distALinea(p, final)));
             let fuera = 0;
-            for (let i = 0; i < pegado.length; i += 3) fuera = Math.max(fuera, distALinea(pegado[i], tmb));
-            const ratio = longitud(pegado) / longitud(tmb);
+            for (let i = 0; i < final.length; i += 2) fuera = Math.max(fuera, distALinea(final[i], tmb));
+            const ratio = longitud(final) / longitud(tmb);
             const motivos = [];
             if (lejosTmb > MAX_PUNTO_TMB) motivos.push('un punto de TMB queda a ' + lejosTmb.toFixed(0) + ' m');
             if (fuera > MAX_PEGADO_FUERA) motivos.push('se aparta ' + fuera.toFixed(0) + ' m de TMB');
@@ -202,10 +302,13 @@ jobs:
                   if (res.error) {
                     Object.assign(item, { ok: false, motivo: 'OSRM: ' + res.error, pegado: [] });
                   } else {
-                    Object.assign(item, { pegado: res.pegado, trozos: res.trozos, confianza: res.confianza }, revisar(tmb, res.pegado));
+                    const mx = mezclar(tmb, res.pegado);
+                    mx.linea = quitarPicos(mx.linea);
+                    Object.assign(item, { pegado: mx.linea, trozos: res.trozos, confianza: res.confianza,
+                      tramosTmb: mx.nTramos, metrosTmb: mx.metrosTmb, pctTmb: mx.pctTmb }, revisar(tmb, mx.linea));
                   }
                   salida.lineas[nom].push(item);
-                  const txt = item.ok ? 'OK' : 'NO VÁLIDO (' + item.motivo + ')';
+                  const txt = (item.ok ? 'OK' : 'NO VÁLIDO (' + item.motivo + ')') + (item.tramosTmb ? ' · ' + item.tramosTmb + ' tramo(s) con el de TMB (' + item.metrosTmb + ' m, ' + item.pctTmb + '%)' : '');
                   console.log(nom + ' · ' + v.headsign + ' · ' + sentido + ': ' + tmb.length + ' → ' + (item.pegado || []).length + ' puntos · ' + txt);
                   resumen.push('| ' + nom + ' | ' + v.headsign + ' | ' + sentido + ' | ' + tmb.length + ' → ' + (item.pegado || []).length + ' | ' + txt + ' |');
                 }
