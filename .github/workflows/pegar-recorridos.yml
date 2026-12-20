@@ -1,5 +1,5 @@
 # ------------------------------------------------------------------
-# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026, v4 del 20/12/2026)
+# PEGAR LOS RECORRIDOS A LAS CALLES DE VERDAD — PRUEBA (18/12/2026, v5 del 20/12/2026)
 #
 # Problema (Alberto y Dani, 18/12/2026): los trazados de TMB tienen pocos
 # puntos (en la 46, tramos rectos de 300 m a 1 km). En curvas, rotondas y
@@ -24,6 +24,10 @@
 #      coja la calle de la parada: si la parada está en el lateral, va por
 #      el lateral. Si aun así la línea no pasa junto a una parada, se pone
 #      el dibujo de TMB 40 m antes y después de esa parada (regla de oro).
+#   3c. v5 (20/12/2026): si el pegado va al lado de TMB, en la misma
+#      dirección y a más de 12 m durante más de 40 m, se ha ido por la calle
+#      o el ramal PARALELO (46 en El Prat): ese trozo va con el de TMB. Y los
+#      empalmes se hacen donde pegado y TMB casi se tocan (sin saltos).
 #   4. Deja el resultado en prueba/pegados.json (TMB y pegado, uno al lado
 #      del otro) para verlo con herramientas/comparar-recorridos.html.
 #
@@ -306,6 +310,17 @@ jobs:
           //  - v4: no pasa junto a una PARADA de la línea (se fue por la calle de al
           //    lado: lateral/central, ramal...).
           const MAX_DESVIO = 40;
+          // v5 (20/12/2026): calle PARALELA. Si el pegado va al lado del dibujo de TMB,
+          // en la misma dirección, a más de MAX_PARALELA m y durante más de
+          // MIN_TRAMO_PARALELO m, es que se ha ido por la calle o el ramal de al lado
+          // (caso de la 46 en El Prat: Camí de Cal Penyasco en vez del ramal de la C-31).
+          // Ese trozo va con el dibujo de TMB.
+          const MAX_PARALELA = 12, MIN_TRAMO_PARALELO = 40, ANGULO_PARALELO = 25;
+          // v5: los empalmes entre pegado y TMB se hacen donde los dos casi se tocan
+          // (a menos de MAX_EMPALME m), para que no salgan "saltos" de lado a lado.
+          const MAX_EMPALME = 6;
+          function rumbo(a, b) { return Math.atan2(rad(b[1] - a[1]) * Math.cos(rad(a[0])), rad(b[0] - a[0])); }
+          function difAngulo(x, y) { const d = Math.abs(((x - y) * 180 / Math.PI) % 360); return d > 180 ? 360 - d : d; }
           function mezclar(tmb, pegado, paradas) {
             const mTmb = prepararTmb(tmb), total = mTmb[mTmb.length - 1];
             // tramos de TMB que el pegado no cubre
@@ -323,6 +338,33 @@ jobs:
             let seg = 1;
             const info = pegado.map((p) => { const r = proyectar(p, tmb, mTmb, seg); seg = r.seg; return r; });
             const bueno = info.map((r) => r.d <= MAX_DESVIO && !enMalo(r.m));
+            // v5: calles paralelas
+            let paralelas = 0;
+            {
+              let ini = -1, largo = 0;
+              const cerrar = (fin) => {
+                if (ini >= 0 && largo >= MIN_TRAMO_PARALELO) { for (let k = ini; k < fin; k++) bueno[k] = false; paralelas++; }
+                ini = -1; largo = 0;
+              };
+              for (let i = 1; i < pegado.length; i++) {
+                const r = info[i], s = Math.max(1, Math.min(tmb.length - 1, r.seg));
+                const ang = difAngulo(rumbo(pegado[i - 1], pegado[i]), rumbo(tmb[s - 1], tmb[s]));
+                const esParalela = r.d > MAX_PARALELA && ang < ANGULO_PARALELO;
+                if (esParalela) { if (ini < 0) ini = i - 1; largo += dist(pegado[i - 1], pegado[i]); }
+                else cerrar(i);
+              }
+              cerrar(pegado.length);
+            }
+            // v5: alargar cada trozo malo hasta donde pegado y TMB casi se tocan
+            for (let i = 0; i < pegado.length; i++) {
+              if (bueno[i]) continue;
+              let k = i - 1;
+              while (k >= 0 && bueno[k] && info[k].d > MAX_EMPALME) { bueno[k] = false; k--; }
+              let j = i; while (j < pegado.length && !bueno[j]) j++;
+              k = j;
+              while (k < pegado.length && bueno[k] && info[k].d > MAX_EMPALME) { bueno[k] = false; k++; }
+              i = k - 1;
+            }
             const out = [];
             let mTramosTmb = 0, nTramos = 0, i = 0;
             while (i < pegado.length) {
@@ -338,7 +380,7 @@ jobs:
               }
               i = j;
             }
-            return { linea: out, nTramos, paradasMal, metrosTmb: Math.round(mTramosTmb), pctTmb: +(100 * mTramosTmb / total).toFixed(1) };
+            return { linea: out, nTramos, paradasMal, paralelas, metrosTmb: Math.round(mTramosTmb), pctTmb: +(100 * mTramosTmb / total).toFixed(1) };
           }
           // Quita "picos" de ida y vuelta (el pegado sale unos metros por
           // una calle y vuelve por el mismo sitio): si el recorrido vuelve a
@@ -380,7 +422,7 @@ jobs:
 
           (async () => {
             const D = JSON.parse(fs.readFileSync('routes_shapes.gtfsdata', 'utf8'));
-            const salida = { fecha: new Date().toISOString(), version: 4, lineas: {} };
+            const salida = { fecha: new Date().toISOString(), version: 5, lineas: {} };
             const resumen = ['| Línea | Variante | Sentido | Paradas | Resultado |', '|---|---|---|---|---|'];
             for (const nom of LINEAS) {
               const d = D[nom];
@@ -412,7 +454,7 @@ jobs:
                     const mx = mezclar(tmb, res.pegado, paradas);
                     mx.linea = quitarPicos(mx.linea, tmb);
                     Object.assign(item, { pegado: mx.linea, trozos: res.trozos, confianza: res.confianza,
-                      tramosTmb: mx.nTramos, metrosTmb: mx.metrosTmb, pctTmb: mx.pctTmb, paradasCorregidas: mx.paradasMal }, revisar(tmb, mx.linea, paradas));
+                      tramosTmb: mx.nTramos, paralelas: mx.paralelas, metrosTmb: mx.metrosTmb, pctTmb: mx.pctTmb, paradasCorregidas: mx.paradasMal }, revisar(tmb, mx.linea, paradas));
                   }
                   salida.lineas[nom].push(item);
                   const txtPar = paradas.length + (conParadas ? '' : ' (sin usar)') + (item.paradasCorregidas ? ' · ' + item.paradasCorregidas + ' con el de TMB' : '');
@@ -424,7 +466,7 @@ jobs:
             }
             fs.mkdirSync('prueba', { recursive: true });
             fs.writeFileSync('prueba/pegados.json', JSON.stringify(salida));
-            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '## Recorridos pegados (prueba v4, con paradas)\n\n' + resumen.join('\n') + '\n');
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '## Recorridos pegados (prueba v5: paradas + calles paralelas)\n\n' + resumen.join('\n') + '\n');
           })().catch(e => { console.error(e); process.exit(1); });
           JSEOF
           node pegar.js
