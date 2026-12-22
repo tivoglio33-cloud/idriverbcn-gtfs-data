@@ -1,0 +1,21 @@
+name: Extraer OSM (rama de prueba)
+on:
+  push:
+    branches: [prueba-osm]
+    paths: ['extraer.py', '.github/workflows/extraer.yml']
+permissions:
+  contents: write
+jobs:
+  x:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          pip install osmium
+          curl -fSL --retry 3 -o /tmp/c.pbf https://download.geofabrik.de/europe/spain/cataluna-latest.osm.pbf
+          python3 extraer.py /tmp/c.pbf
+          ls -lh *.gz
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add *.gz && git commit -m "Datos OSM de prueba" && git push
