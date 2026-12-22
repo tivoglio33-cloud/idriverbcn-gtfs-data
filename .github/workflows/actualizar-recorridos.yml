@@ -1389,6 +1389,12 @@ jobs:
       - name: Publicar en este mismo repo
         run: |
           cp assets/gtfs/routes_shapes.gtfsdata routes_shapes.gtfsdata
+          # ARREGLOS DE RECORRIDO (22/12/2026): sitios revisados por Alberto donde
+          # el dibujo de TMB se sale de la calzada (carpeta arreglos). Solo se
+          # ponen si TMB sigue dibujando ese trozo igual que cuando se revisó.
+          # Si algo falla, se publica lo de TMB tal cual. Para quitarlos todos:
+          # borrar la línea "node arreglos/aplicar.js".
+          node arreglos/aplicar.js routes_shapes.gtfsdata || echo "AVISO: arreglos no puestos, sale TMB tal cual"
           if [ -f datos_web/lineas.json ]; then
             mkdir -p web
             cp -r datos_web/. web/
