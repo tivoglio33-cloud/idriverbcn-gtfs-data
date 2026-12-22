@@ -76,7 +76,7 @@ def v7(nom,tll):
             if st@hh[z]>.3 and st@(hh[z]+gh[-1])>0:G.append(Lp[z]);gh.append(hh[z])
         while len(G)>1 and ((T[y]-G[-1])@hh[-1]<.5 or (T[y]-G[-1])@gh[-1]<-.5):G.pop();gh.pop()
         m0,m1=TM[x],TM[y];out+=[*q0[(d>=pos)&(d<m0-1)],*G,T[y]];pos=m1+1
-        arr.append(dict(p=T[(x+y)//2],m=round(float(lt)),sep=round(float(seg(T[x:y+1],L[j0:j1+1])),1)))
+        arr.append(dict(viejo=T[x:y+1],nuevo=np.array([*G,T[y]]),p=T[(x+y)//2],m=round(float(lt)),sep=round(float(seg(T[x:y+1],L[j0:j1+1])),1)))
     out+=[*q0[d>=pos]]
     return dict(linea=np.array(out),T=T,L=L,LH=LH,rel=r['rel'],arreglos=arr)
 if __name__=='__main__':
