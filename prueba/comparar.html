@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iDriverBCN · Comparar recorridos (TMB / pegado)</title>
+<!--
+  HERRAMIENTA DE PRUEBA (18/12/2026). Se abre con doble clic en el PC.
+  Lee prueba/pegados.json del repo público idriverbcn-gtfs-data (lo deja el
+  workflow "Pegar recorridos a las calles (prueba)") y pinta, una encima de
+  otra:
+    - ROJO discontinuo: el trazado de TMB tal cual (lo que sale hoy en la app)
+    - VERDE: el mismo recorrido pegado a las calles de verdad
+    - Puntos AZULES (v4, 20/12/2026): las paradas de ese sentido, que el
+      pegado usa como puntos obligados de paso. En ROJO, las que la línea
+      final no respeta (no debería haber ninguna).
+  Con mapa de calles o con la ortofoto del ICGC (la de la app).
+-->
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+  #mapa { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 10px; left: 10px; z-index: 2; background: #fff;
+    padding: 10px 12px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+    max-width: 330px; font-size: 14px;
+  }
+  #panel h1 { font-size: 16px; margin: 0 0 8px; }
+  select, button { font-size: 14px; padding: 4px 6px; margin: 2px 0; }
+  .leyenda span { display: inline-block; width: 26px; height: 0; vertical-align: middle; margin-right: 6px; }
+  .tmb { border-top: 4px dashed #d32f2f; }
+  .peg { border-top: 5px solid #2e7d32; }
+  .par { width: 12px !important; height: 12px !important; border-radius: 50%; background: #1565c0; border: 2px solid #fff; box-shadow: 0 0 0 1px #1565c0; }
+  #estado { margin-top: 6px; padding: 6px; border-radius: 6px; background: #f1f1f1; }
+  .ok { color: #2e7d32; font-weight: bold; }
+  .no { color: #c62828; font-weight: bold; }
+  label { cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<div id="panel">
+  <h1>Comparar recorridos</h1>
+  <div>Línea: <select id="linea"></select></div>
+  <div>Variante: <select id="variante"></select></div>
+  <div class="leyenda" style="margin-top:6px">
+    <div><span class="tmb"></span>TMB (como se ve hoy)</div>
+    <div><span class="peg"></span>Pegado a las calles</div>
+    <div><span class="par"></span>Paradas (puntos obligados)</div>
+  </div>
+  <div style="margin-top:6px">
+    <label><input type="checkbox" id="verTmb" checked> TMB</label>
+    <label><input type="checkbox" id="verPeg" checked> Pegado</label>
+    <label><input type="checkbox" id="verPar" checked> Paradas</label>
+  </div>
+  <div style="margin-top:6px">
+    <button id="btnCalles">🗺️ Calles</button>
+    <button id="btnSat">🛰️ Satélite</button>
+  </div>
+  <div style="margin-top:6px">
+    <button id="btnAnt">◀ Anterior</button>
+    <button id="btnSig">Siguiente cambio ▶</button>
+    <div id="cambio" style="font-size:13px;margin-top:2px"></div>
+  </div>
+  <div id="estado">Cargando…</div>
+</div>
+<script>
+const URL_DATOS = 'https://raw.githubusercontent.com/tivoglio33-cloud/idriverbcn-gtfs-data/main/prueba/pegados.json';
+const ESTILO_CALLES = 'https://tiles.openfreemap.org/styles/liberty';
+const ESTILO_SAT = {
+  version: 8,
+  sources: { orto: { type: 'raster', tileSize: 256, maxzoom: 20, attribution: '© ICGC',
+    tiles: ['https://geoserveis.icgc.cat/icc_mapesmultibase/noutm/wmts/orto/GRID3857/{z}/{x}/{y}.jpeg'] } },
+  layers: [{ id: 'orto', type: 'raster', source: 'orto' }],
+};
+let datos = null, actual = null, estiloListo = false;
+const mapa = new maplibregl.Map({ container: 'mapa', style: ESTILO_CALLES, center: [2.17, 41.39], zoom: 12 });
+mapa.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+const $ = (id) => document.getElementById(id);
+const geo = (pts) => ({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: (pts || []).map(([la, lo]) => [lo, la]) } });
+
+function pintar() {
+  // OJO: no usar mapa.isStyleLoaded(): da false mientras bajan trozos de
+  // mapa y la línea se quedaba sin pintar al saltar de un sitio a otro.
+  if (!actual || !estiloListo) return;
+  const capas = [
+    ['tmb', actual.tmb, { 'line-color': '#d32f2f', 'line-width': 4, 'line-dasharray': [2, 1.5] }, $('verTmb').checked],
+    ['peg', actual.pegado, { 'line-color': '#2e7d32', 'line-width': 5, 'line-opacity': 0.85 }, $('verPeg').checked],
+  ];
+  for (const [id, pts, paint, visible] of capas) {
+    if (mapa.getSource(id)) mapa.getSource(id).setData(geo(pts));
+    else {
+      mapa.addSource(id, { type: 'geojson', data: geo(pts) });
+      mapa.addLayer({ id, type: 'line', source: id, layout: { 'line-join': 'round', 'line-cap': 'round' }, paint });
+    }
+    mapa.setLayoutProperty(id, 'visibility', visible ? 'visible' : 'none');
+  }
+  // Paradas: azul = respetada, rojo = la línea no pasa junto a ella
+  const fuera = new Set((actual.paradasFuera || []).map((t) => String(t).split(' ')[0]));
+  const puntos = { type: 'FeatureCollection', features: (actual.paradas || []).map(([la, lo, codi, nom]) => ({
+    type: 'Feature', properties: { nom: codi + ' · ' + nom, mal: fuera.has(String(codi)) ? 1 : 0 },
+    geometry: { type: 'Point', coordinates: [lo, la] } })) };
+  if (mapa.getSource('par')) mapa.getSource('par').setData(puntos);
+  else {
+    mapa.addSource('par', { type: 'geojson', data: puntos });
+    mapa.addLayer({ id: 'par', type: 'circle', source: 'par', paint: {
+      'circle-radius': 6, 'circle-stroke-width': 2, 'circle-stroke-color': '#fff',
+      'circle-color': ['case', ['==', ['get', 'mal'], 1], '#c62828', '#1565c0'] } });
+    mapa.on('click', 'par', (e) => new maplibregl.Popup().setLngLat(e.lngLat).setText(e.features[0].properties.nom).addTo(mapa));
+  }
+  mapa.setLayoutProperty('par', 'visibility', $('verPar').checked ? 'visible' : 'none');
+  // TMB por encima para ver bien por dónde corta; las paradas encima de todo
+  if (mapa.getLayer('tmb')) mapa.moveLayer('tmb');
+  if (mapa.getLayer('par')) mapa.moveLayer('par');
+}
+
+function elegirVariante() {
+  const lista = datos.lineas[$('linea').value] || [];
+  actual = lista[+$('variante').value];
+  if (!actual) return;
+  const e = actual.ok
+    ? '<span class="ok">✔ Válido</span>'
+    : '<span class="no">✘ No válido</span> — se quedaría el de TMB<br><small>' + (actual.motivo || '') + '</small>';
+  $('estado').innerHTML = e + '<br><small>Puntos: TMB ' + actual.tmb.length + ' → pegado ' + (actual.pegado || []).length
+    + (actual.ratio ? ' · largo ×' + actual.ratio : '')
+    + '<br>Paradas: ' + (actual.paradas || []).length + (actual.conParadas === false ? ' (no se pudieron usar)' : '')
+    + (actual.paradasCorregidas ? ' · ' + actual.paradasCorregidas + ' con el dibujo de TMB' : '') + '</small>';
+  const todos = actual.tmb.concat(actual.pegado || []);
+  const b = new maplibregl.LngLatBounds();
+  todos.forEach(([la, lo]) => b.extend([lo, la]));
+  if (!b.isEmpty()) mapa.fitBounds(b, { padding: 40, duration: 0 });
+  pintar();
+}
+
+function elegirLinea() {
+  const lista = datos.lineas[$('linea').value] || [];
+  $('variante').innerHTML = lista.map((v, i) => '<option value="' + i + '">' + v.headsign + ' · ' + v.sentido + (v.ok ? '' : ' ✘') + '</option>').join('');
+  elegirVariante();
+}
+
+function cambiarEstilo(estilo) {
+  estiloListo = false;
+  mapa.setStyle(estilo, { diff: false });
+}
+
+// ---- Ir de cambio en cambio (22/12/2026) ----
+// Un "cambio" es un sitio donde la línea verde no sigue a TMB. Si varias
+// líneas pasan por el mismo sitio (a menos de unos 100 m), sale una vez.
+let cambios = [], nCambio = -1;
+function prepararCambios() {
+  cambios = [];
+  for (const [n, vs] of Object.entries(datos.lineas)) vs.forEach((v, i) => (v.arreglos || []).forEach((a) => {
+    const ya = cambios.find((c) => Math.hypot((c.p[1] - a.p[1]) * 0.75, c.p[0] - a.p[0]) < 0.0009);
+    if (ya) { if (!ya.lineas.includes(n)) ya.lineas.push(n); } else cambios.push({ n, i, m: a.m, p: a.p, lineas: [n] });
+  }));
+  $('cambio').textContent = cambios.length + ' sitios cambiados';
+}
+function irCambio(paso) {
+  if (!cambios.length) return;
+  nCambio = (nCambio + paso + cambios.length) % cambios.length;
+  const c = cambios[nCambio];
+  $('linea').value = c.n; elegirLinea();
+  $('variante').value = c.i; elegirVariante();
+  mapa.jumpTo({ center: [c.p[1], c.p[0]], zoom: c.m > 400 ? 15.3 : 17 });
+  $('cambio').textContent = 'Cambio ' + (nCambio + 1) + ' de ' + cambios.length + ' · líneas: ' + c.lineas.join(', ');
+}
+$('btnSig').onclick = () => irCambio(1);
+$('btnAnt').onclick = () => irCambio(nCambio < 0 ? 0 : -1);
+$('linea').onchange = elegirLinea;
+$('variante').onchange = elegirVariante;
+$('verTmb').onchange = pintar;
+$('verPeg').onchange = pintar;
+$('verPar').onchange = pintar;
+$('btnCalles').onclick = () => cambiarEstilo(ESTILO_CALLES);
+$('btnSat').onclick = () => cambiarEstilo(ESTILO_SAT);
+mapa.on('style.load', () => { estiloListo = true; pintar(); });
+
+fetch(URL_DATOS + '?t=' + Date.now())
+  .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+  .then((j) => {
+    datos = j;
+    const nombres = Object.keys(j.lineas);
+    $('linea').innerHTML = nombres.map((n) => '<option>' + n + '</option>').join('');
+    $('estado').textContent = 'Prueba del ' + new Date(j.fecha).toLocaleString('es-ES');
+    elegirLinea();
+    prepararCambios();
+  })
+  .catch((e) => { $('estado').innerHTML = '<span class="no">Aún no hay resultado de la prueba.</span><br><small>Lanza antes el workflow "Pegar recorridos a las calles (prueba)" en GitHub. (' + e.message + ')</small>'; });
+</script>
+</body>
+</html>
