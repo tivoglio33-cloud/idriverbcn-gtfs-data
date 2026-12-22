@@ -18,4 +18,4 @@ jobs:
           ls -lh *.gz
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add *.gz && git commit -m "Datos OSM de prueba" && git push
+          git add *.gz log.txt && git commit -m "Datos OSM de prueba" && git push
