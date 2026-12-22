@@ -2,7 +2,7 @@ import pickle,json,gzip,sys,numpy as np
 import matplotlib;matplotlib.use('Agg');import matplotlib.pyplot as plt
 from v6 import xy,cs,B,ll,dens,en_calle,seg
 from scipy.spatial import cKDTree
-res=pickle.load(open('/tmp/res.pkl','rb'));Q=[(h,o,xy(P)) for h,o,P in cs]
+import os;res=pickle.load(open(os.environ.get('RES','/tmp/res.pkl'),'rb'));Q=[(h,o,xy(P)) for h,o,P in cs]
 C=np.array([(q[:,0].min(),q[:,1].min(),q[:,0].max(),q[:,1].max()) for _,_,q in Q])
 def panel(ax,k,c,r,t=''):
     x,y=c;I=np.where((C[:,2]>x-r)&(C[:,0]<x+r)&(C[:,3]>y-r)&(C[:,1]<y+r))[0]

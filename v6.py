@@ -130,7 +130,7 @@ def unir(nom,tll):
             i,j2=corte(b,True);i2,j3=corte(blo[k+1],False)
             if j2>=cj:out+=[*L[cj:j2+1]];mos+=LM[j2]-LM[cj]
             out+=[*T[i+1:i2]];cj=j3
-    F=np.array(out);return dict(linea=F,osm=mos/largo(F),rel=rid,name=name,g=g,huecos=hue,T=T,L=L,ini=TM[blo[0][0][0]],fin=TM[-1]-TM[blo[-1][-1][0]])
+    F=np.array(out);return dict(linea=F,osm=mos/largo(F),rel=rid,name=name,g=g,huecos=hue,T=T,L=L,p=p,blo=blo,dec=dec,LH=LH,LM=LM,TM=TM,TH=TH,ini=TM[blo[0][0][0]],fin=TM[-1]-TM[blo[-1][-1][0]])
 if __name__=='__main__':
     TT=json.load(open(B+'routes_shapes.gtfsdata'));tot=0;res={};mo=mt=0
     for nom,d in TT.items():
